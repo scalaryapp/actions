@@ -1,0 +1,22 @@
+name: scy-bundle self-test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  selftest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Shellcheck
+        run: shellcheck scy-bundle/*.sh scy-bundle/test/*.sh
+      - name: Self-test
+        run: bash scy-bundle/test/selftest.sh

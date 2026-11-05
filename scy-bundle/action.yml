@@ -8,11 +8,11 @@ inputs:
     required: false
     default: ${{ github.event.repository.name }}
   auth-type:
-    description: 'Authentication type: "token" or "oidc"'
+    description: 'Authentication type: "oidc" (GitHub OIDC federation, no stored secret) or "token" (a long-lived access token, for runners without OIDC)'
     required: false
-    default: 'token'
+    default: 'oidc'
   token:
-    description: 'Scalary access token (required for auth-type: token)'
+    description: 'Scalary access token (required for auth-type: token, refused otherwise)'
     required: false
   account-id:
     description: 'Scalary account ID'
@@ -32,18 +32,21 @@ inputs:
     required: false
     default: 'latest'
   extra-args:
-    description: 'Additional arguments to pass to scy bundle (e.g., --push-bundle=false --docker-registry-host "nscr.io/...")'
+    description: 'Additional arguments to pass to scy bundle (e.g., --push-bundle=false --docker-registry-host "nscr.io/..."). Split like shell words, honouring quotes, but nothing in it is expanded or run.'
     required: false
     default: ''
 
 runs:
   using: 'composite'
   steps:
+    # Inputs reach every script through env, never as expressions in run:
+    # text, so no input can run as shell code.
     - name: Install scy
       shell: bash
+      env:
+        VERSION: ${{ inputs.scy-version }}
       run: |
         set -euo pipefail
-        VERSION="${{ inputs.scy-version }}"
         if [ "$VERSION" = "latest" ]; then
           VERSION="$(curl -fsSL "https://scalary-binary-releases.s3.us-east-1.amazonaws.com/scy/latest-version" | tr -d '\r\n[:space:]')"
           if [ -z "$VERSION" ]; then
@@ -76,50 +79,37 @@ runs:
 
     - name: Configure Scalary remote
       shell: bash
-      run: |
-        mkdir -p ~/.scalary
-
-        if [ "${{ inputs.auth-type }}" = "oidc" ]; then
-          cat > ~/.scalary/scalary-cli.toml <<TOML_END
-        [scalary]
-        active_remote = "ci"
-        [scalary.remotes.ci]
-        name = "ci"
-        host = "${{ inputs.host }}"
-        account_id = "${{ inputs.account-id }}"
-        org_id = "${{ inputs.org-id }}"
-        org_name = "${{ inputs.org-name }}"
-        [scalary.remotes.ci.oidc_federation]
-        provider = "github-actions"
-        TOML_END
-        else
-          if [ -z "${{ inputs.token }}" ]; then
-            echo "::error::token is required for token auth"
-            exit 1
-          fi
-          cat > ~/.scalary/scalary-cli.toml <<TOML_END
-        [scalary]
-        active_remote = "ci"
-        [scalary.remotes.ci]
-        name = "ci"
-        host = "${{ inputs.host }}"
-        account_id = "${{ inputs.account-id }}"
-        token = "${{ inputs.token }}"
-        org_id = "${{ inputs.org-id }}"
-        org_name = "${{ inputs.org-name }}"
-        TOML_END
-        fi
+      env:
+        SCALARY_AUTH_TYPE: ${{ inputs.auth-type }}
+        SCALARY_TOKEN: ${{ inputs.token }}
+        SCALARY_HOST: ${{ inputs.host }}
+        SCALARY_ACCOUNT_ID: ${{ inputs.account-id }}
+        SCALARY_ORG_ID: ${{ inputs.org-id }}
+        SCALARY_ORG_NAME: ${{ inputs.org-name }}
+      run: bash "$GITHUB_ACTION_PATH/configure.sh"
 
     - name: Configure Docker credentials
       shell: bash
+      env:
+        SCALARY_HOST: ${{ inputs.host }}
       run: |
         scy remote configure-docker
         # Verify the credential helper was actually configured
         if [ ! -f ~/.docker/config.json ] || ! grep -q '"credHelpers"' ~/.docker/config.json; then
-          echo "::error::Failed to configure Docker credential helper for docker-registry.${{ inputs.host }}"
+          echo "::error::Failed to configure Docker credential helper for docker-registry.${SCALARY_HOST}"
           exit 1
         fi
 
     - name: Bundle
       shell: bash
-      run: scy bundle --app "${{ inputs.app }}" --revision "$(git rev-parse HEAD)" ${{ inputs.extra-args }}
+      env:
+        SCY_APP: ${{ inputs.app }}
+        SCY_EXTRA_ARGS: ${{ inputs.extra-args }}
+      run: bash "$GITHUB_ACTION_PATH/bundle.sh"
+
+    # The configuration holds the credential: remove it even when a step
+    # failed, so it never outlives the job on a self-hosted runner.
+    - name: Remove Scalary credentials
+      if: always()
+      shell: bash
+      run: rm -f "$HOME/.scalary/scalary-cli.toml" "$HOME/.scalary/scalary-cli.toml.lock"
