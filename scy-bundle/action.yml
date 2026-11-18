@@ -41,9 +41,11 @@ runs:
   steps:
     - name: Install scy
       shell: bash
+      env:
+        SCY_VERSION: "${{ inputs.scy-version }}"
       run: |
         set -euo pipefail
-        VERSION="${{ inputs.scy-version }}"
+        VERSION="$SCY_VERSION"
         if [ "$VERSION" = "latest" ]; then
           VERSION="$(curl -fsSL "https://scalary-binary-releases.s3.us-east-1.amazonaws.com/scy/latest-version" | tr -d '\r\n[:space:]')"
           if [ -z "$VERSION" ]; then
@@ -76,50 +78,79 @@ runs:
 
     - name: Configure Scalary remote
       shell: bash
+      env:
+        SCY_AUTH_TYPE: "${{ inputs.auth-type }}"
+        SCY_TOKEN: "${{ inputs.token }}"
+        SCY_HOST: "${{ inputs.host }}"
+        SCY_ACCOUNT_ID: "${{ inputs.account-id }}"
+        SCY_ORG_ID: "${{ inputs.org-id }}"
+        SCY_ORG_NAME: "${{ inputs.org-name }}"
       run: |
-        mkdir -p ~/.scalary
+        set -euo pipefail
+        python3 - <<'PY'
+        import json
+        import os
+        from pathlib import Path
+        import tempfile
 
-        if [ "${{ inputs.auth-type }}" = "oidc" ]; then
-          cat > ~/.scalary/scalary-cli.toml <<TOML_END
-        [scalary]
-        active_remote = "ci"
-        [scalary.remotes.ci]
-        name = "ci"
-        host = "${{ inputs.host }}"
-        account_id = "${{ inputs.account-id }}"
-        org_id = "${{ inputs.org-id }}"
-        org_name = "${{ inputs.org-name }}"
-        [scalary.remotes.ci.oidc_federation]
-        provider = "github-actions"
-        TOML_END
-        else
-          if [ -z "${{ inputs.token }}" ]; then
-            echo "::error::token is required for token auth"
-            exit 1
-          fi
-          cat > ~/.scalary/scalary-cli.toml <<TOML_END
-        [scalary]
-        active_remote = "ci"
-        [scalary.remotes.ci]
-        name = "ci"
-        host = "${{ inputs.host }}"
-        account_id = "${{ inputs.account-id }}"
-        token = "${{ inputs.token }}"
-        org_id = "${{ inputs.org-id }}"
-        org_name = "${{ inputs.org-name }}"
-        TOML_END
-        fi
+        def toml_string(value):
+            # JSON and TOML share basic-string escapes, except JSON allows a
+            # literal DEL. Keep Unicode as UTF-8, not JSON surrogate pairs.
+            return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
+
+        lines = ['[scalary]', 'active_remote = "ci"', '[scalary.remotes.ci]', 'name = "ci"']
+        for field in ("host", "account_id", "org_id", "org_name"):
+            lines.append(f'{field} = {toml_string(os.environ["SCY_" + field.upper()])}')
+        if os.environ["SCY_AUTH_TYPE"] == "oidc":
+            # OIDC never persists a supplied long-lived credential.
+            lines.extend(['[scalary.remotes.ci.oidc_federation]', 'provider = "github-actions"'])
+        else:
+            if not os.environ["SCY_TOKEN"]:
+                raise SystemExit("::error::token is required for token auth")
+            lines.append(f'token = {toml_string(os.environ["SCY_TOKEN"])}')
+
+        directory = Path.home() / ".scalary"
+        directory.mkdir(mode=0o700, exist_ok=True)
+        directory.chmod(0o700)
+        fd, temporary = tempfile.mkstemp(dir=directory, prefix=".scalary-cli-")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as config:
+                os.fchmod(config.fileno(), 0o600)
+                config.write("\n".join(lines) + "\n")
+            os.replace(temporary, directory / "scalary-cli.toml")
+        finally:
+            Path(temporary).unlink(missing_ok=True)
+        PY
 
     - name: Configure Docker credentials
       shell: bash
+      env:
+        SCY_HOST: "${{ inputs.host }}"
       run: |
         scy remote configure-docker
         # Verify the credential helper was actually configured
         if [ ! -f ~/.docker/config.json ] || ! grep -q '"credHelpers"' ~/.docker/config.json; then
-          echo "::error::Failed to configure Docker credential helper for docker-registry.${{ inputs.host }}"
+          echo "::error::Failed to configure Docker credential helper for docker-registry.$SCY_HOST"
           exit 1
         fi
 
     - name: Bundle
       shell: bash
-      run: scy bundle --app "${{ inputs.app }}" --revision "$(git rev-parse HEAD)" ${{ inputs.extra-args }}
+      env:
+        SCY_APP: "${{ inputs.app }}"
+        SCY_EXTRA_ARGS: "${{ inputs.extra-args }}"
+      run: |
+        set -euo pipefail
+        python3 - <<'PY'
+        import os
+        import shlex
+        import subprocess
+
+        try:
+            extra_args = shlex.split(os.environ["SCY_EXTRA_ARGS"])
+        except ValueError:
+            raise SystemExit("::error::extra-args has unmatched quotes or an unfinished escape")
+        revision = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+        os.execvp("scy", ["scy", "bundle", "--app", os.environ["SCY_APP"],
+                          "--revision", revision, *extra_args])
+        PY
