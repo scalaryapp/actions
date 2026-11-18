@@ -130,6 +130,7 @@ class ActionTest(unittest.TestCase):
         self.assertFalse(self.marker.exists(), "host executed in an error message")
 
     def test_config_preserves_literal_values_and_cannot_inject_toml(self):
+        self.inputs["auth-type"] = "token"
         names = {"host": "host", "account-id": "account_id", "org-id": "org_id",
                  "org-name": "org_name", "token": "token"}
         literal = 'literal$HOME`uname`\\"\n[injected]\nvalue = "unexpected"\t\u2603\U0001f680\x1f\x7f'
@@ -143,6 +144,7 @@ class ActionTest(unittest.TestCase):
             self.assertTrue(remote[field] == literal, "config value did not round-trip")
 
     def test_config_is_private_with_permissive_umask(self):
+        self.inputs["auth-type"] = "token"
         old = os.umask(0)
         try:
             self.assert_success(self.run_step("Configure Scalary remote"))
@@ -153,6 +155,7 @@ class ActionTest(unittest.TestCase):
         self.assertEqual((directory / "scalary-cli.toml").stat().st_mode & 0o777, 0o600)
 
     def test_existing_config_becomes_private(self):
+        self.inputs["auth-type"] = "token"
         directory = self.home / ".scalary"
         directory.mkdir(mode=0o755)
         config = directory / "scalary-cli.toml"
@@ -162,14 +165,36 @@ class ActionTest(unittest.TestCase):
         self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
         self.assertEqual(config.stat().st_mode & 0o777, 0o600)
 
-    def test_oidc_uses_federation_even_when_a_token_is_supplied(self):
-        self.inputs["auth-type"] = "oidc"
+    def test_auth_type_defaults_to_oidc(self):
+        self.assertEqual(self.action["inputs"]["auth-type"].get("default"), "oidc")
+
+    def test_default_uses_federation_without_a_token(self):
+        # With no auth-type set, the default (oidc) must configure federation and
+        # persist no token.
+        self.inputs["token"] = ""
+        self.assertEqual(self.inputs["auth-type"], "oidc")
         self.assert_success(self.run_step("Configure Scalary remote"))
         remote = self.config()["scalary"]["remotes"]["ci"]
         self.assertEqual(remote["oidc_federation"], {"provider": "github-actions"})
         self.assertNotIn("token", remote)
 
-    def test_missing_token_fails_without_writing_config(self):
+    def test_oidc_refuses_a_supplied_token_without_writing_config(self):
+        self.inputs["auth-type"] = "oidc"
+        self.inputs["token"] = "synthetic-value"
+        result = self.run_step("Configure Scalary remote")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.home / ".scalary/scalary-cli.toml").exists())
+
+    def test_token_auth_persists_the_token(self):
+        self.inputs["auth-type"] = "token"
+        self.inputs["token"] = "synthetic-value"
+        self.assert_success(self.run_step("Configure Scalary remote"))
+        remote = self.config()["scalary"]["remotes"]["ci"]
+        self.assertEqual(remote["token"], "synthetic-value")
+        self.assertNotIn("oidc_federation", remote)
+
+    def test_missing_token_in_token_auth_fails_without_writing_config(self):
+        self.inputs["auth-type"] = "token"
         self.inputs["token"] = ""
         result = self.run_step("Configure Scalary remote")
         self.assertNotEqual(result.returncode, 0)

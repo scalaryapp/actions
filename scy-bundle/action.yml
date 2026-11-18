@@ -8,11 +8,11 @@ inputs:
     required: false
     default: ${{ github.event.repository.name }}
   auth-type:
-    description: 'Authentication type: "token" or "oidc"'
+    description: 'Authentication type: "oidc" (default, GitHub Actions OIDC federation) or "token"'
     required: false
-    default: 'token'
+    default: 'oidc'
   token:
-    description: 'Scalary access token (required for auth-type: token)'
+    description: 'Scalary access token. Required for auth-type: token; must not be set for auth-type: oidc'
     required: false
   account-id:
     description: 'Scalary account ID'
@@ -102,11 +102,21 @@ runs:
         for field in ("host", "account_id", "org_id", "org_name"):
             lines.append(f'{field} = {toml_string(os.environ["SCY_" + field.upper()])}')
         if os.environ["SCY_AUTH_TYPE"] == "oidc":
-            # OIDC never persists a supplied long-lived credential.
+            # OIDC is the default and never persists a long-lived credential. A
+            # supplied token is refused rather than silently ignored, so a
+            # workflow that still means to use token auth fails loudly with a
+            # one-line fix instead of quietly switching to federation it has not
+            # set up.
+            if os.environ["SCY_TOKEN"]:
+                raise SystemExit(
+                    "::error::auth-type is 'oidc' (the default) but a token was provided; "
+                    "set auth-type: token to use a long-lived token, or remove the token "
+                    "input to use OIDC federation"
+                )
             lines.extend(['[scalary.remotes.ci.oidc_federation]', 'provider = "github-actions"'])
         else:
             if not os.environ["SCY_TOKEN"]:
-                raise SystemExit("::error::token is required for token auth")
+                raise SystemExit("::error::token is required for auth-type: token")
             lines.append(f'token = {toml_string(os.environ["SCY_TOKEN"])}')
 
         directory = Path.home() / ".scalary"
