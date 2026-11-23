@@ -28,7 +28,7 @@ inputs:
     required: false
     default: 'scalary.com'
   scy-version:
-    description: 'scy release version (linux-amd64 tarball from scalary-binary-releases)'
+    description: 'scy release version (linux-amd64 tarball from scalary-binary-releases, checked against the SHA256SUMS published with it)'
     required: false
     default: 'latest'
   extra-args:
@@ -41,38 +41,9 @@ runs:
   steps:
     - name: Install scy
       shell: bash
-      run: |
-        set -euo pipefail
-        VERSION="${{ inputs.scy-version }}"
-        if [ "$VERSION" = "latest" ]; then
-          VERSION="$(curl -fsSL "https://scalary-binary-releases.s3.us-east-1.amazonaws.com/scy/latest-version" | tr -d '\r\n[:space:]')"
-          if [ -z "$VERSION" ]; then
-            echo "::error::latest-version endpoint returned empty version"
-            exit 1
-          fi
-        fi
-        URL="https://scalary-binary-releases.s3.us-east-1.amazonaws.com/scy/${VERSION}/scy-${VERSION}-linux-amd64.tar.gz"
-        WORKDIR=$(mktemp -d)
-        trap 'rm -rf "$WORKDIR"' EXIT
-        curl -fsSL "$URL" -o "$WORKDIR/scy.tar.gz"
-        tar -xzf "$WORKDIR/scy.tar.gz" -C "$WORKDIR"
-        sudo mkdir -p /usr/local/bin
-        install_bin() {
-          local name="$1"
-          local path=""
-          if [ -f "$WORKDIR/$name" ]; then
-            path="$WORKDIR/$name"
-          else
-            path=$(find "$WORKDIR" -name "$name" -type f -print -quit)
-          fi
-          if [ -z "$path" ] || [ ! -f "$path" ]; then
-            echo "::error::Could not find ${name} in extracted archive"
-            exit 1
-          fi
-          sudo install -m 0755 "$path" "/usr/local/bin/$name"
-        }
-        install_bin scy
-        install_bin docker-credential-scy
+      env:
+        SCY_VERSION: ${{ inputs.scy-version }}
+      run: bash "$GITHUB_ACTION_PATH/install-scy.sh"
 
     - name: Configure Scalary remote
       shell: bash
