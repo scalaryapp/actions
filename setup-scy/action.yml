@@ -1,0 +1,33 @@
+name: 'Set up scy'
+description: 'Install a checksum-verified scy and sign this job in to Scalary as a workload identity, with no secret to store'
+author: 'Scalary'
+
+inputs:
+  identity:
+    description: "The workload identity this job signs in as, shown in the app's Source settings. Required."
+    required: true
+  org-id:
+    description: "The ID of the Scalary organization this job builds for, shown on the organization's Settings page. Required."
+    required: true
+  host:
+    description: 'The Scalary host to sign in to.'
+    required: false
+    default: 'scalary.com'
+  version:
+    description: 'The scy release to install, such as 0.0.46. Leave empty for the release this version of the action pins.'
+    required: false
+    default: ''
+
+runs:
+  using: 'composite'
+  steps:
+    # Inputs reach the script through env, never as expressions in run: text,
+    # so no input can run as shell code.
+    - name: Install scy and sign in
+      shell: bash
+      env:
+        SETUP_SCY_IDENTITY: ${{ inputs.identity }}
+        SETUP_SCY_ORG_ID: ${{ inputs.org-id }}
+        SETUP_SCY_HOST: ${{ inputs.host }}
+        SETUP_SCY_VERSION: ${{ inputs.version }}
+      run: bash "$GITHUB_ACTION_PATH/setup.sh"

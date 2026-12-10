@@ -2,6 +2,56 @@
 
 Composite GitHub Actions for building and pushing [Scalary](https://scalary.com) apps from CI.
 
+## `setup-scy`
+
+Installs the `scy` CLI and the Scalary Docker credential helper, and signs the
+job in to Scalary as your repository's workload identity. The job proves who it
+is with a GitHub ID token on every run, so there is no Scalary secret to store.
+The default install is the `scy` release this version of the action pins, and
+it is checked against SHA-256 values committed in the action before anything is
+installed.
+
+Copy the workload identity from the app's Source settings into the `identity`
+input. Supply the organization ID from the organization's Settings page as `org-id`.
+
+```yaml
+name: Bundle
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+jobs:
+  bundle:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: scalaryapp/actions/setup-scy@v1
+        with:
+          identity: scid_wi_...
+          org-id: ${{ vars.SCALARY_ORG_ID }}
+      - run: scy bundle --app api
+```
+
+The job needs `id-token: write`: that is how it gets the GitHub ID token it
+signs in with.
+
+### Inputs
+
+| Input | Required | Default | Description |
+| --- | --- | --- | --- |
+| `identity` | yes | — | The workload identity this job signs in as, shown in the app's Source settings. |
+| `org-id` | yes | — | The ID of the Scalary organization this job builds for, shown on the organization's Settings page. |
+| `host` | no | `scalary.com` | The Scalary host to sign in to. |
+| `version` | no | the pinned release | The `scy` release to install, such as `0.0.46`. It is checked against that release's published SHA-256 sums. |
+
+### Compatibility
+
+- Linux and macOS runners, X64 and ARM64.
+
 ## `scy-bundle`
 
 Installs the `scy` CLI and the Scalary Docker credential helper, configures a
