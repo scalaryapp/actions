@@ -25,6 +25,8 @@ def main():
     steps = []
     for step in action["runs"]["steps"]:
         rendered = dict(step)
+        # Composite input conditions are checked by the routing test.
+        rendered.pop("if", None)
         rendered["run"] = expand(step["run"], inputs)
         if "env" in step:
             rendered["env"] = {k: expand(str(v), inputs) for k, v in step["env"].items()}

@@ -54,16 +54,75 @@ signs in with.
 
 ## `scy-bundle`
 
-Installs the `scy` CLI and the Scalary Docker credential helper, configures a
-Scalary remote, and runs `scy bundle` to push your container images and app
-bundle for the checked-out commit. Run it on every push and pull request so
-every commit you might deploy already has a matching bundle.
+Installs the `scy` CLI and the Scalary Docker credential helper, then runs
+`scy bundle` to push your container images and app bundle for the checked-out
+commit.
 
-### Quick start (OIDC)
+### Quick start (workload identity)
 
-By default (`auth-type: auto`) the action authenticates with **GitHub Actions
-OIDC federation** whenever the job can request an OIDC token, so no long-lived
-Scalary token is stored on the runner. The job must grant `id-token: write`:
+Copy the workload identity ID from your app's Source settings and the
+organization ID from your organization's Settings page. Use a fresh runner.
+The action installs a checksum-verified version of scy and signs in with the
+job's GitHub ID token. Your organization must have workload identity builds
+enabled.
+
+Use an ephemeral runner without a saved Scalary CLI configuration. Run
+`scy-bundle` before any step that creates a Scalary CLI configuration. A
+persistent self-hosted runner can retain this configuration between jobs.
+GitHub withholds ID tokens from forked pull requests, so those jobs cannot
+sign in with a workload identity.
+
+`scy-bundle` passes `identity` and `org-id` to `setup-scy`. If an error
+mentions the setup-scy step's inputs, check those inputs on your `scy-bundle`
+step. Workload identity sign-in uses the pinned release and ignores the
+service-account inputs.
+
+```yaml
+name: Bundle
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+jobs:
+  bundle:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - uses: scalaryapp/actions/scy-bundle@main
+        with:
+          identity: ${{ vars.SCALARY_WORKLOAD_IDENTITY_ID }}
+          org-id: ${{ vars.SCALARY_ORG_ID }}
+```
+
+### Inputs
+
+| Input | Required | Default | Description |
+| --- | --- | --- | --- |
+| `identity` | workload identity only | — | Workload identity ID from your app's Source settings. Use an ephemeral runner with a fresh Scalary CLI configuration. |
+| `org-id` | yes | — | Scalary organisation ID. |
+| `account-id` | service account only¹ | — | Scalary account ID. |
+| `org-name` | service account only | — | Scalary organisation name. |
+| `user-id` | no | — | Service-account sign-in only. Deprecated. Use `account-id`. |
+| `auth-type` | no | `auto` | Service-account sign-in only. `auto`, `oidc` or `token`. `auto` uses OIDC when the job can request a GitHub OIDC token and otherwise falls back to `token`. |
+| `token` | no | — | Service-account sign-in only. Scalary access token. Used for `auth-type: token`, or for `auth-type: auto` when the job has no OIDC permission. |
+| `app` | no | repository name | Application name to bundle under. |
+| `host` | no | `scalary.com` | Scalary remote host. |
+| `scy-version` | no | `latest` | Service-account sign-in only. `scy` release version to install. |
+| `extra-args` | no | — | Extra arguments passed to `scy bundle`, e.g. `--push-bundle=false --docker-registry-host "nscr.io/..."`. Uses shell-style quoting and leaves variables, globs, and command substitutions literal. |
+
+¹ For service-account sign-in, either `account-id` or the deprecated `user-id` must be set.
+
+### Existing service-account workflows
+
+Leave `identity` unset for service-account sign-in. By default (`auth-type: auto`),
+the action uses service-account OIDC when the job can request a GitHub ID token.
+Grant the job `id-token: write`.
 
 ```yaml
 name: Bundle
@@ -93,33 +152,14 @@ The [Continuous Integration guide](https://docs.scalary.com/guides/ci-bundling)
 covers the full setup: creating the CI service account, connecting your GitHub
 organisation so Scalary trusts its OIDC tokens, and setting the `vars` above.
 
-### Inputs
-
-| Input | Required | Default | Description |
-| --- | --- | --- | --- |
-| `account-id` | yes¹ | — | Scalary account ID. |
-| `org-id` | yes | — | Scalary organisation ID. |
-| `org-name` | yes | — | Scalary organisation name. |
-| `user-id` | no | — | Deprecated: use `account-id`. |
-| `auth-type` | no | `auto` | `auto`, `oidc` or `token`. `auto` uses OIDC when the job can request a GitHub OIDC token and otherwise falls back to `token`. |
-| `token` | no | — | Scalary access token. Used for `auth-type: token`, or for `auth-type: auto` when the job has no OIDC permission. |
-| `app` | no | repository name | Application name to bundle under. |
-| `host` | no | `scalary.com` | Scalary remote host. |
-| `scy-version` | no | `latest` | `scy` release version to install. |
-| `extra-args` | no | — | Extra arguments passed to `scy bundle`, e.g. `--push-bundle=false --docker-registry-host "nscr.io/..."`. Parsed with shell-style quoting; variables, globs, and command substitution are **not** expanded. |
-
-¹ Either `account-id` or the deprecated `user-id` must be set.
-
-### Authentication
-
-- **Auto (default).** If the job has `id-token: write`, the action uses OIDC
-  federation and your GitHub organisation must be connected to Scalary so it
+- **Auto (default).** If the job has `id-token: write`, the action uses
+  service-account OIDC. Connect your GitHub organisation to Scalary so it
   trusts tokens from your repository. Without that permission it falls back to
   the `token` input, and fails if none is given.
-- **OIDC (strict).** Set `auth-type: oidc` to require OIDC; the step fails if
-  the job cannot request an OIDC token.
-- **Token.** To force a long-lived access token — for example on a self-hosted
-  runner without OIDC — set `auth-type: token` and pass `token`:
+- **Service-account OIDC (strict).** Set `auth-type: oidc` to require
+  service-account OIDC. The step fails if the job cannot request an OIDC token.
+- **Token.** Set `auth-type: token` and pass `token` to use a long-lived
+  access token. This works on self-hosted runners without OIDC.
 
   ```yaml
       - uses: scalaryapp/actions/scy-bundle@main
@@ -131,8 +171,7 @@ organisation so Scalary trusts its OIDC tokens, and setting the `vars` above.
           org-name: ${{ vars.SCALARY_ORG_NAME }}
   ```
 
-  Prefer OIDC where possible — it avoids storing, rotating, and revoking
-  secrets.
+  Service-account OIDC avoids storing, rotating, and revoking secrets.
 
 ### Compatibility
 

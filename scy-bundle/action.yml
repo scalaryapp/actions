@@ -1,5 +1,5 @@
 name: 'Scalary Bundle'
-description: 'Install scy, configure remote, and run scy bundle'
+description: 'Install scy and run scy bundle to push images and an app bundle.'
 author: 'Scalary'
 
 inputs:
@@ -7,36 +7,39 @@ inputs:
     description: 'Application name'
     required: false
     default: ${{ github.event.repository.name }}
+  identity:
+    description: 'The workload identity this job signs in as, shown in the app''s Source settings. Required for workload identity sign-in.'
+    required: false
   auth-type:
     description: >-
-      Authentication type: "auto", "oidc" or "token". "auto" (the default)
-      uses workload identity (OIDC) whenever the job can request a GitHub
+      Service-account sign-in only. Authentication type: "auto", "oidc" or "token". "auto" (the default)
+      uses service-account OIDC whenever the job can request a GitHub
       OIDC token (it has `permissions: id-token: write`), and falls back to
       the long-lived token only when it cannot. Set "token" to force the
-      long-lived token, or "oidc" to require workload identity.
+      long-lived token, or "oidc" to require service-account OIDC.
     required: false
     default: 'auto'
   token:
-    description: 'Scalary access token (used for auth-type: token, or for auth-type: auto when the job has no OIDC permission)'
+    description: 'Service-account sign-in only. Scalary access token (used for auth-type: token, or for auth-type: auto when the job has no OIDC permission)'
     required: false
   account-id:
-    description: 'Scalary account ID'
+    description: 'Service-account sign-in only. Scalary account ID'
     required: false
   user-id:
-    description: 'Deprecated: use account-id instead'
+    description: 'Service-account sign-in only. Deprecated: use account-id instead'
     required: false
   org-id:
     description: 'Scalary org ID'
     required: true
   org-name:
-    description: 'Scalary org name'
-    required: true
+    description: 'Scalary org name. Required for service-account sign-in only.'
+    required: false
   host:
     description: 'Scalary remote host'
     required: false
     default: 'scalary.com'
   scy-version:
-    description: 'scy release version (linux-amd64 tarball from scalary-binary-releases)'
+    description: 'Service-account sign-in only. scy release version (linux-amd64 tarball from scalary-binary-releases)'
     required: false
     default: 'latest'
   extra-args:
@@ -53,6 +56,7 @@ runs:
     # syntax. Keep it that way: actions/scy_bundle_action_test.go fails the
     # build if a `${{` appears inside a `run:` block.
     - name: Install scy
+      if: inputs.identity == ''
       shell: bash
       env:
         SCY_VERSION: "${{ inputs.scy-version }}"
@@ -104,6 +108,7 @@ runs:
         install_bin docker-credential-scy
 
     - name: Configure Scalary remote
+      if: inputs.identity == ''
       shell: bash
       env:
         SCY_AUTH_TYPE: ${{ inputs.auth-type }}
@@ -143,13 +148,18 @@ runs:
           exit 1
         fi
 
+        if [[ -z "${SCY_ORG_NAME//[[:space:]]/}" ]]; then
+          echo "::error::org-name is required for service-account sign-in"
+          exit 1
+        fi
+
         reject_control account-id "$ACCOUNT_ID"
         reject_control org-id "$SCY_ORG_ID"
         reject_control org-name "$SCY_ORG_NAME"
         reject_control host "$SCY_HOST"
         reject_control token "$SCY_TOKEN"
 
-        # Default to workload identity. The long-lived token is used only when
+        # Default to service-account OIDC. The long-lived token is used only when
         # asked for, or when the job has no OIDC permission and a token was
         # supplied.
         AUTH_TYPE="$SCY_AUTH_TYPE"
@@ -158,10 +168,10 @@ runs:
             if [ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
               AUTH_TYPE=oidc
             elif [ -n "$SCY_TOKEN" ]; then
-              echo "::notice::This job has no OIDC permission (permissions: id-token: write), so scy-bundle is falling back to the long-lived token. Prefer workload identity (auth-type: oidc)."
+              echo "::notice::This job has no OIDC permission (permissions: id-token: write), so scy-bundle is falling back to the long-lived token. Prefer service-account OIDC (auth-type: oidc)."
               AUTH_TYPE=token
             else
-              echo "::error::No workload identity and no token: grant the job 'permissions: id-token: write' to use OIDC, or pass the token input"
+              echo "::error::No service-account OIDC and no token: grant the job 'permissions: id-token: write' to use OIDC, or pass the token input"
               exit 1
             fi
             ;;
@@ -213,6 +223,7 @@ runs:
         chmod 600 "$config_file"
 
     - name: Configure Docker credentials
+      if: inputs.identity == ''
       shell: bash
       env:
         SCY_HOST: ${{ inputs.host }}
@@ -223,6 +234,28 @@ runs:
           echo "::error::Failed to configure Docker credential helper for docker-registry.$SCY_HOST"
           exit 1
         fi
+
+    - name: Set up workload identity
+      if: inputs.identity != ''
+      shell: bash
+      env:
+        SETUP_SCY_IDENTITY: ${{ inputs.identity }}
+        SETUP_SCY_ORG_ID: ${{ inputs.org-id }}
+        SETUP_SCY_HOST: ${{ inputs.host }}
+        SETUP_SCY_VERSION: ''
+      run: |
+        set -euo pipefail
+        if [[ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" || -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]]; then
+          echo "::error::Add id-token: write to this job's permissions to sign in with a workload identity." >&2
+          exit 1
+        fi
+        config="$HOME/.scalary/scalary-cli.toml"
+        if [[ -e "$config" || -L "$config" ]]; then
+          echo "::error::Run scy-bundle on a fresh runner without a saved Scalary CLI configuration." >&2
+          exit 1
+        fi
+        setup_dir="$GITHUB_ACTION_PATH/../setup-scy"
+        GITHUB_ACTION_PATH="$setup_dir" bash "$setup_dir/setup.sh"
 
     - name: Bundle
       shell: bash

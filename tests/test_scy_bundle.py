@@ -117,6 +117,104 @@ class ActionTest(unittest.TestCase):
     def config(self):
         return tomllib.loads((self.home / ".scalary/scalary-cli.toml").read_text())
 
+    def workload_setup(self):
+        self.inputs = {
+            "identity": "scid_wi_756750k975uol2bkch5t5ci8p0",
+            "org-id": "scid_org_tam2ku7l8nap5rql5jvp6dpc5k",
+            "host": "example.invalid",
+        }
+        bundle = self.root / "scy-bundle"
+        bundle.mkdir(exist_ok=True)
+        setup = self.root / "setup-scy"
+        setup.mkdir(exist_ok=True)
+        (setup / "setup.sh").write_text(
+            'set -euo pipefail\n'
+            'test "$GITHUB_ACTION_PATH" -ef "$(dirname "$0")"\n'
+            'printf "%s\n" "$SETUP_SCY_IDENTITY" "$SETUP_SCY_ORG_ID" '
+            '"$SETUP_SCY_HOST" "$SETUP_SCY_VERSION" > "$SCY_TEST_MARKER"\n'
+        )
+        return {
+            "GITHUB_ACTION_PATH": str(bundle),
+            "ACTIONS_ID_TOKEN_REQUEST_URL": "https://oidc.invalid",
+            "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "unused",
+        }
+
+    def test_workload_mode_routes_to_shared_setup_without_a_remote(self):
+        self.assertIn("identity", self.action["inputs"])
+        self.assertTrue(self.action["inputs"]["org-id"]["required"])
+        self.assertEqual(self.action["inputs"]["host"]["default"], "scalary.com")
+        steps = {step["name"]: step for step in self.action["runs"]["steps"]}
+        self.assertEqual(steps["Set up workload identity"]["if"], "inputs.identity != ''")
+        for name in ("Install scy", "Configure Scalary remote", "Configure Docker credentials"):
+            self.assertEqual(steps[name]["if"], "inputs.identity == ''")
+        self.assertNotIn("if", steps["Bundle"])
+
+        self.assert_success(self.run_step("Set up workload identity", self.workload_setup()))
+        self.assertEqual(self.marker.read_text().splitlines(), [
+            self.inputs["identity"], self.inputs["org-id"], self.inputs["host"], "",
+        ])
+        self.assertFalse((self.home / ".scalary").exists())
+
+    def test_workload_mode_refuses_missing_id_token_permission(self):
+        for missing in ("ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_ID_TOKEN_REQUEST_TOKEN"):
+            with self.subTest(missing=missing):
+                job = self.workload_setup()
+                del job[missing]
+                result = self.run_step("Set up workload identity", job)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stderr.strip(),
+                                 "::error::Add id-token: write to this job's permissions to sign in with a workload identity.")
+                self.assertFalse(self.marker.exists())
+                self.assertFalse((self.home / ".scalary").exists())
+
+    def test_workload_mode_refuses_preexisting_scy_config(self):
+        job = self.workload_setup()
+        config = self.home / ".scalary/scalary-cli.toml"
+        config.parent.mkdir()
+        original = '[scalary]\nactive_remote = "existing"\n'
+        config.write_text(original)
+        result = self.run_step("Set up workload identity", job)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stderr.strip(),
+                         "::error::Run scy-bundle on a fresh runner without a saved Scalary CLI configuration.")
+        self.assertEqual(config.read_text(), original)
+        self.assertFalse(self.marker.exists())
+
+    def test_workload_mode_only_delegates_to_setup_scy(self):
+        step = next(
+            step for step in self.action["runs"]["steps"]
+            if step["name"] == "Set up workload identity"
+        )
+        script = step["run"]
+        self.assertNotRegex(
+            script, r"\b(?:curl|wget|sha256sum|shasum|configure-docker)\b|\bscy\s+remote\b"
+        )
+        self.assertNotRegex(
+            script, r">+[^\n]*(?:GITHUB_PATH|scalary-cli\.toml|\$\{?config\b)"
+        )
+        self.assertEqual(
+            script.rpartition("\nfi\n")[2].strip().splitlines(),
+            [
+                'setup_dir="$GITHUB_ACTION_PATH/../setup-scy"',
+                'GITHUB_ACTION_PATH="$setup_dir" bash "$setup_dir/setup.sh"',
+            ],
+        )
+
+    def test_workload_mode_runs_the_real_setup_scy(self):
+        job = self.workload_setup()
+        self.inputs["host"] = "example.invalid\n"
+        job["GITHUB_ACTION_PATH"] = str(ACTION.parent)
+        for name in ("GITHUB_ENV", "GITHUB_PATH"):
+            job[name] = str(self.root / name)
+        result = self.run_step("Set up workload identity", job)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(
+            result.stderr.strip(),
+            "::error::host must not contain control characters or line breaks",
+        )
+        for name in ("GITHUB_ENV", "GITHUB_PATH"):
+            self.assertFalse(Path(job[name]).exists())
+
     def test_all_inputs_are_literal_in_their_shell_steps(self):
         routes = {
             "scy-version": "Install scy", "auth-type": "Configure Scalary remote",
@@ -267,7 +365,6 @@ class ActionTest(unittest.TestCase):
         (self.root / "SHA256SUMS").write_text("0" * 64 + "  scy-0.0.1-linux-amd64.tar.gz\n")
         result = self.run_step("Install scy")
         self.assertNotEqual(result.returncode, 0)
-
 
 if __name__ == "__main__":
     unittest.main()
