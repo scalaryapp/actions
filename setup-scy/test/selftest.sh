@@ -30,14 +30,13 @@ printf '#!/bin/sh\nexit 0\n' >"$work/stage/docker-credential-scy"
 chmod +x "$work/stage/scy" "$work/stage/docker-credential-scy"
 tar -C "$work/stage" -czf "$work/releases/9.9.9/scy-9.9.9-linux-amd64.tar.gz" scy docker-credential-scy
 good="$(sha "$work/releases/9.9.9/scy-9.9.9-linux-amd64.tar.gz")"
-printf '%s  scy-9.9.9-linux-amd64.tar.gz\n' "$good" >"$work/releases/9.9.9/scy-9.9.9-SHA256SUMS"
 
-# action copies the action with a release.env pinning 9.9.9 at the given hash.
+# action copies the action and publishes 9.9.9's SHA256SUMS with the given linux-amd64 hash.
 action() {
   rm -rf "$work/action"
   mkdir -p "$work/action"
   cp "$here/setup.sh" "$here/action.yml" "$work/action/"
-  printf 'SCY_VERSION=9.9.9\nSHA256_linux_amd64=%s\n' "$1" >"$work/action/release.env"
+  printf '%s  scy-9.9.9-linux-amd64.tar.gz\n' "$1" >"$work/releases/9.9.9/scy-9.9.9-SHA256SUMS"
 }
 
 org_id_fixture=scid_org_tam2ku7l8nap5rql5jvp6dpc5k
@@ -48,14 +47,14 @@ run() {
   (cd "$work/runner" && env -i PATH="/usr/bin:/bin" HOME="$work/runner" RUNNER_TEMP="$work/runner/temp" \
     RUNNER_OS="${OS:-Linux}" RUNNER_ARCH="${ARCH:-X64}" GITHUB_ENV="$work/runner/env" GITHUB_PATH="$work/runner/path" \
     GITHUB_ACTION_PATH="$work/action" SETUP_SCY_TEST_RELEASES_URL="file://$work/releases" SCY_STUB_LOG="$work/scy.log" \
-    SETUP_SCY_ORG_ID="$org_id_fixture" "$@" bash "$work/action/setup.sh") >"$work/out" 2>&1
+    SETUP_SCY_ORG_ID="$org_id_fixture" SETUP_SCY_VERSION=9.9.9 "$@" bash "$work/action/setup.sh") >"$work/out" 2>&1
 }
 
 installed() { [ -x "$work/runner/temp/setup-scy/bin/scy" ] && [ -x "$work/runner/temp/setup-scy/bin/docker-credential-scy" ]; }
 
-# --- The pinned release installs, the identity is exported, and Docker is configured.
+# --- An exact release installs, the identity is exported, and Docker is configured.
 action "$good"
-run SETUP_SCY_IDENTITY=scid_wi_756750k975uol2bkch5t5ci8p0 SETUP_SCY_HOST=scalary.com && pass "pinned install succeeds" || bad "pinned install failed: $(cat "$work/out")"
+run SETUP_SCY_IDENTITY=scid_wi_756750k975uol2bkch5t5ci8p0 SETUP_SCY_HOST=scalary.com && pass "exact version install succeeds" || bad "exact version install failed: $(cat "$work/out")"
 installed && pass "scy and docker-credential-scy installed" || bad "binaries missing"
 grep -qx "$work/runner/temp/setup-scy/bin" "$work/runner/path" && pass "bin dir added to GITHUB_PATH" || bad "GITHUB_PATH: $(cat "$work/runner/path")"
 grep -qx 'SCALARY_ACCOUNT_ID=scid_wi_756750k975uol2bkch5t5ci8p0' "$work/runner/env" && pass "identity exported as SCALARY_ACCOUNT_ID" || bad "GITHUB_ENV: $(cat "$work/runner/env")"
@@ -86,12 +85,55 @@ if run SETUP_SCY_IDENTITY=scid_wi_x; then bad "checksum mismatch accepted"; else
 grep -q 'failed its checksum' "$work/out" && pass "mismatch says so" || bad "message: $(cat "$work/out")"
 installed && bad "installed a tampered archive" || pass "nothing installed from a tampered archive"
 
-# --- An explicit version is checked against that release's SHA256SUMS.
+# --- The version is required: an exact version or latest, with no default. A missing or malformed
+# value is refused before any download: the releases URL points nowhere, so a download would fail
+# with a different message.
+missing_msg="::error::version is required: set it to an exact version such as 0.0.50 (recommended for credentialed CI) or to 'latest'"
+malformed_msg="::error::version must be an exact version such as 0.0.50 or 0.0.50-rc.1 (recommended for credentialed CI), or 'latest'"
+refused_before_download() {
+  local want="$1" label="$2"
+  shift 2
+  if run SETUP_SCY_TEST_RELEASES_URL="file://$work/nowhere" SETUP_SCY_IDENTITY=scid_wi_x "$@"; then bad "$label accepted"; return; fi
+  grep -qxF "$want" "$work/out" && pass "$label refused with its message" || bad "$label message: $(cat "$work/out")"
+  [ ! -s "$work/runner/env" ] && [ ! -s "$work/runner/path" ] && ! installed && pass "$label installs nothing" || bad "$label installed or exported"
+}
 action "$good"
-run SETUP_SCY_IDENTITY=scid_wi_x SETUP_SCY_VERSION=9.9.9 && installed && pass "explicit version installs" || bad "explicit version: $(cat "$work/out")"
-printf '%s  scy-9.9.9-linux-amd64.tar.gz\n' "$(printf '1%.0s' {1..64})" >"$work/releases/9.9.9/scy-9.9.9-SHA256SUMS"
-if run SETUP_SCY_IDENTITY=scid_wi_x SETUP_SCY_VERSION=9.9.9; then bad "explicit version with a wrong sum accepted"; else pass "explicit version with a wrong sum refused"; fi
-if run SETUP_SCY_IDENTITY=scid_wi_x SETUP_SCY_VERSION='9.9.9;id'; then bad "malformed version accepted"; else pass "malformed version refused"; fi
+refused_before_download "$missing_msg" "empty version" SETUP_SCY_VERSION=
+refused_before_download "$missing_msg" "blank version" SETUP_SCY_VERSION='   '
+for v in '9.9.9;id' v9.9.9 9.9 9.9.9.9 9.9.9-beta.1 9.9.9-rc LATEST ' 9.9.9' $'latest\n' 09.9.9; do
+  refused_before_download "$malformed_msg" "malformed version $(printf '%q' "$v")" SETUP_SCY_VERSION="$v"
+done
+# scy-bundle runs this script with its own input name, so the message names the input the caller set.
+refused_before_download "${missing_msg/version is/scy-version is}" "missing scy-bundle scy-version" SETUP_SCY_VERSION_INPUT=scy-version SETUP_SCY_VERSION=
+version_spec="$(sed -n '/^  version:/,/^  [a-z]/p' "$here/action.yml")"
+grep -qx '    required: true' <<<"$version_spec" && ! grep -q '^    default:' <<<"$version_spec" &&
+  pass "action.yml requires version with no default" || bad "action.yml version input is not required, or has a default"
+[ ! -e "$here/release.env" ] && ! grep -q 'release.env' "$here/setup.sh" "$here/action.yml" &&
+  pass "no committed release digests" || bad "release.env is still present or referenced"
+
+# --- An exact version is checked against that release's SHA256SUMS.
+action "$good"
+run SETUP_SCY_IDENTITY=scid_wi_x SETUP_SCY_VERSION=9.9.9 && installed && pass "exact version installs" || bad "exact version: $(cat "$work/out")"
+action "$(printf '1%.0s' {1..64})"
+if run SETUP_SCY_IDENTITY=scid_wi_x SETUP_SCY_VERSION=9.9.9; then bad "exact version with a wrong sum accepted"; else pass "exact version with a wrong sum refused"; fi
+installed && bad "installed with a wrong sum" || pass "nothing installed with a wrong sum"
+printf '%s  scy-9.9.9-darwin-arm64.zip\n' "$good" >"$work/releases/9.9.9/scy-9.9.9-SHA256SUMS"
+if run SETUP_SCY_IDENTITY=scid_wi_x SETUP_SCY_VERSION=9.9.9; then bad "SHA256SUMS without the archive accepted"; else pass "SHA256SUMS without the archive refused"; fi
+grep -qF 'no checksum for scy-9.9.9-linux-amd64.tar.gz' "$work/out" && pass "missing sum says so" || bad "message: $(cat "$work/out")"
+
+# --- latest resolves through the bucket's latest-version pointer, then checks that release's sums.
+action "$good"
+printf '9.9.9' >"$work/releases/latest-version"
+run SETUP_SCY_IDENTITY=scid_wi_x SETUP_SCY_VERSION=latest && installed && grep -qxF 'Installed scy 9.9.9; this job signs in as scid_wi_x' "$work/out" &&
+  pass "latest resolves through latest-version" || bad "latest: $(cat "$work/out")"
+action "$(printf '1%.0s' {1..64})"
+if run SETUP_SCY_IDENTITY=scid_wi_x SETUP_SCY_VERSION=latest; then bad "latest with a wrong sum accepted"; else pass "latest with a wrong sum refused"; fi
+installed && bad "latest installed with a wrong sum" || pass "nothing installed for latest with a wrong sum"
+action "$good"
+printf '../9.9.9' >"$work/releases/latest-version"
+if run SETUP_SCY_IDENTITY=scid_wi_x SETUP_SCY_VERSION=latest; then bad "malformed latest pointer accepted"; else pass "malformed latest pointer refused"; fi
+grep -qF "the latest scy release pointer doesn't hold an exact version" "$work/out" && pass "malformed pointer says so" || bad "message: $(cat "$work/out")"
+rm -f "$work/releases/latest-version"
 
 # --- Unsupported runners are refused.
 if OS=Windows run SETUP_SCY_IDENTITY=scid_wi_x; then bad "Windows accepted"; else pass "Windows refused"; fi
@@ -104,11 +146,11 @@ else
 fi
 
 # --- Platform selection. The real-runner job runs Linux X64 only, so macOS and ARM64 are proven here.
-# Each case pins only its own platform's sum; every other platform's pin is wrong.
+# Each case publishes only its own platform's right sum; every other platform's sum is wrong.
 zeros="$(printf '0%.0s' {1..64})"
 platform_action() {
   action "$zeros"
-  printf '%s=%s\n' "$1" "$2" >>"$work/action/release.env"
+  printf '%s  %s\n' "$2" "$1" >>"$work/releases/9.9.9/scy-9.9.9-SHA256SUMS"
 }
 platform_archive() {
   local name="$1"
@@ -125,10 +167,10 @@ with zipfile.ZipFile(sys.argv[1], "w") as z:
 }
 platform_installed() { installed && grep -qF "# $1" "$work/runner/temp/setup-scy/bin/docker-credential-scy"; }
 
-platform_action SHA256_darwin_amd64 "$(platform_archive scy-9.9.9-darwin-amd64.zip)"
+platform_action scy-9.9.9-darwin-amd64.zip "$(platform_archive scy-9.9.9-darwin-amd64.zip)"
 OS=macOS run SETUP_SCY_IDENTITY=scid_wi_x && platform_installed scy-9.9.9-darwin-amd64.zip &&
   pass "macOS selects darwin zip and installs through unzip" || bad "macOS selects darwin zip and installs through unzip: $(cat "$work/out")"
-platform_action SHA256_linux_arm64 "$(platform_archive scy-9.9.9-linux-arm64.tar.gz)"
+platform_action scy-9.9.9-linux-arm64.tar.gz "$(platform_archive scy-9.9.9-linux-arm64.tar.gz)"
 ARCH=ARM64 run SETUP_SCY_IDENTITY=scid_wi_x && platform_installed scy-9.9.9-linux-arm64.tar.gz &&
   pass "ARM64 selects arm64" || bad "ARM64 selects arm64: $(cat "$work/out")"
 
@@ -139,7 +181,7 @@ if run SETUP_SCY_IDENTITY=scid_wi_x SETUP_SCY_HOST=$'scalary.com\nPATH=/evil'; t
     pass "host input guard refuses invalid input" || bad "host input guard refuses invalid input: $(cat "$work/out")"
 fi
 if run SETUP_SCY_IDENTITY=scid_wi_x SETUP_SCY_VERSION='9.9.9;id'; then bad "version input guard refuses invalid input"; else
-  grep -qxF '::error::version must look like 0.0.46' "$work/out" &&
+  grep -qxF "$malformed_msg" "$work/out" &&
     pass "version input guard refuses invalid input" || bad "version input guard refuses invalid input: $(cat "$work/out")"
 fi
 identity_fixture=scid_wi_756750k975uol2bkch5t5ci8p0

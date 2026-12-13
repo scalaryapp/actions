@@ -49,24 +49,35 @@ case "${RUNNER_ARCH:-}" in
   *) fail "setup-scy supports X64 and ARM64 runners, not ${RUNNER_ARCH:-an unknown architecture}" ;;
 esac
 
+# The scy release is a required, explicit choice: an exact version, or "latest". The input's name
+# differs between setup-scy (version) and scy-bundle (scy-version), so messages name the one the
+# caller set. Both checks run before anything is downloaded.
+version_input="${SETUP_SCY_VERSION_INPUT:-version}"
+version_choices="an exact version such as 0.0.50"
+version="${SETUP_SCY_VERSION:-}"
+[ -n "${version//[[:space:]]/}" ] ||
+  fail "$version_input is required: set it to $version_choices (recommended for credentialed CI) or to 'latest'"
+exact_version='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$'
+if [ "$version" != latest ] && ! [[ "$version" =~ $exact_version ]]; then
+  fail "$version_input must be $version_choices or 0.0.50-rc.1 (recommended for credentialed CI), or 'latest'"
+fi
+
 releases="${SETUP_SCY_TEST_RELEASES_URL:-https://scalary-binary-releases.s3.us-east-1.amazonaws.com/scy}"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
-version="${SETUP_SCY_VERSION:-}"
-if [ -z "$version" ]; then
-  # shellcheck source=/dev/null
-  . "$GITHUB_ACTION_PATH/release.env"
-  version="$SCY_VERSION"
-  want_var="SHA256_${os}_${arch}"
-  want="${!want_var:-}"
-else
-  [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "version must look like 0.0.46"
-  curl -fsSL --retry 3 "$releases/$version/scy-$version-SHA256SUMS" -o "$work/SHA256SUMS" ||
-    fail "couldn't download the checksums for scy $version"
-  want="$(awk -v f="scy-$version-$os-$arch.$ext" '$2 == f {print $1}' "$work/SHA256SUMS")"
+if [ "$version" = latest ]; then
+  version="$(curl -fsSL --retry 3 "$releases/latest-version" | tr -d '\r\n[:space:]')" ||
+    fail "couldn't resolve the latest scy release"
+  [[ "$version" =~ $exact_version ]] || fail "the latest scy release pointer doesn't hold an exact version"
 fi
+
+# Every install is checked against the release's own SHA256SUMS. Objects under scy/<version>/ are
+# write-once in the release bucket, so a published version's sums and archives can't be replaced.
 archive="scy-$version-$os-$arch.$ext"
+curl -fsSL --retry 3 "$releases/$version/scy-$version-SHA256SUMS" -o "$work/SHA256SUMS" ||
+  fail "couldn't download the checksums for scy $version"
+want="$(awk -v f="$archive" '$2 == f {print $1}' "$work/SHA256SUMS")"
 [[ "$want" =~ ^[0-9a-f]{64}$ ]] || fail "no checksum for $archive"
 
 curl -fsSL --retry 3 "$releases/$version/$archive" -o "$work/$archive" || fail "couldn't download $archive"

@@ -14,9 +14,12 @@ inputs:
     required: false
     default: 'scalary.com'
   version:
-    description: 'The scy release to install, such as 0.0.46. Leave empty for the release this version of the action pins.'
-    required: false
-    default: ''
+    description: >-
+      Required. The scy release to install: an exact version such as 0.0.50
+      (recommended for credentialed CI), or "latest" for the newest release.
+      Either way the download is checked against that release's published
+      SHA-256 sums before anything is installed.
+    required: true
 
 runs:
   using: 'composite'
