@@ -29,8 +29,8 @@ inputs:
     description: 'Service-account sign-in only. Deprecated: use account-id instead'
     required: false
   org-id:
-    description: 'Scalary org ID'
-    required: true
+    description: 'Service-account sign-in only. Scalary org ID'
+    required: false
   org-name:
     description: 'Scalary org name. Required for service-account sign-in only.'
     required: false
@@ -40,7 +40,7 @@ inputs:
     default: 'scalary.com'
   scy-version:
     description: >-
-      Required. The scy release to install: an exact version such as 0.0.50
+      Required. The scy release to install: an exact version such as 0.0.51
       (recommended for credentialed CI), or "latest" for the newest release.
       Either way the download is checked against that release's published
       SHA-256 sums before anything is installed.
@@ -69,12 +69,12 @@ runs:
         # "latest". Both checks run before anything is downloaded.
         VERSION="$SCY_VERSION"
         if [[ -z "${VERSION//[[:space:]]/}" ]]; then
-          echo "::error::scy-version is required: set it to an exact version such as 0.0.50 (recommended for credentialed CI) or to 'latest'" >&2
+          echo "::error::scy-version is required: set it to an exact version such as 0.0.51 (recommended for credentialed CI) or to 'latest'" >&2
           exit 1
         fi
         exact_version='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$'
         if [ "$VERSION" != latest ] && ! [[ "$VERSION" =~ $exact_version ]]; then
-          echo "::error::scy-version must be an exact version such as 0.0.50 or 0.0.50-rc.1 (recommended for credentialed CI), or 'latest'" >&2
+          echo "::error::scy-version must be an exact version such as 0.0.51 or 0.0.52-rc.1 (recommended for credentialed CI), or 'latest'" >&2
           exit 1
         fi
         RELEASES="https://scalary-binary-releases.s3.us-east-1.amazonaws.com/scy"
@@ -251,7 +251,6 @@ runs:
       shell: bash
       env:
         SETUP_SCY_IDENTITY: ${{ inputs.identity }}
-        SETUP_SCY_ORG_ID: ${{ inputs.org-id }}
         SETUP_SCY_HOST: ${{ inputs.host }}
         SETUP_SCY_VERSION: ${{ inputs.scy-version }}
         SETUP_SCY_VERSION_INPUT: scy-version

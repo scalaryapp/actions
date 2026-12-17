@@ -6,16 +6,13 @@ inputs:
   identity:
     description: "The workload identity this job signs in as, shown in the app's Source settings. Required."
     required: true
-  org-id:
-    description: "The ID of the Scalary organization this job builds for, shown on the organization's Settings page. Required."
-    required: true
   host:
     description: 'The Scalary host to sign in to.'
     required: false
     default: 'scalary.com'
   version:
     description: >-
-      Required. The scy release to install: an exact version such as 0.0.50
+      Required. The scy release to install: an exact version such as 0.0.51
       (recommended for credentialed CI), or "latest" for the newest release.
       Either way the download is checked against that release's published
       SHA-256 sums before anything is installed.
@@ -30,7 +27,6 @@ runs:
       shell: bash
       env:
         SETUP_SCY_IDENTITY: ${{ inputs.identity }}
-        SETUP_SCY_ORG_ID: ${{ inputs.org-id }}
         SETUP_SCY_HOST: ${{ inputs.host }}
         SETUP_SCY_VERSION: ${{ inputs.version }}
       run: bash "$GITHUB_ACTION_PATH/setup.sh"

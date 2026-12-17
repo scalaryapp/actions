@@ -10,6 +10,32 @@ fail() {
   exit 1
 }
 
+# First release that finds this job's organization from its workload identity.
+scy_min_version=0.0.51
+
+version_before() {
+  local LC_ALL=C i
+  local -a a b
+  IFS=.- read -r -a a <<<"$1"
+  IFS=.- read -r -a b <<<"$2"
+  for i in 0 1 2 4; do
+    # Index 3 is the literal "rc". A missing candidate number means final.
+    if ((i == 4)); then
+      [[ -n ${a[4]:-} ]] || return 1
+      [[ -n ${b[4]:-} ]] || return 0
+    fi
+    if ((${#a[i]} != ${#b[i]})); then
+      ((${#a[i]} < ${#b[i]}))
+      return
+    fi
+    if [[ ${a[i]} != "${b[i]}" ]]; then
+      [[ ${a[i]} < ${b[i]} ]]
+      return
+    fi
+  done
+  return 1
+}
+
 # no_control refuses a value with control characters, which includes line breaks, so a value can't
 # add lines to $GITHUB_ENV.
 no_control() {
@@ -27,13 +53,6 @@ if [ -z "$identity" ]; then
   fail "Name the workload identity this job signs in as: the setup-scy step's \`identity\` input, or SCALARY_ACCOUNT_ID. The app's Source settings show it."
 fi
 no_control identity "$identity"
-org_id="${SETUP_SCY_ORG_ID:-}"
-no_control org-id "$org_id"
-org_id="${org_id#"${org_id%%[![:space:]]*}"}"
-org_id="${org_id%"${org_id##*[![:space:]]}"}"
-if [ -z "$org_id" ]; then
-  fail "Name the organization this job builds for: the setup-scy step's \`org-id\` input, or SCALARY_ORG_ID. The organization's Settings page shows it. Missing: SCALARY_ORG_ID."
-fi
 host="${SETUP_SCY_HOST:-scalary.com}"
 no_control host "$host"
 [ -n "${RUNNER_TEMP:-}" ] || fail "RUNNER_TEMP is not set: setup-scy runs only in GitHub Actions"
@@ -53,13 +72,13 @@ esac
 # differs between setup-scy (version) and scy-bundle (scy-version), so messages name the one the
 # caller set. Both checks run before anything is downloaded.
 version_input="${SETUP_SCY_VERSION_INPUT:-version}"
-version_choices="an exact version such as 0.0.50"
+version_choices="an exact version such as 0.0.51"
 version="${SETUP_SCY_VERSION:-}"
 [ -n "${version//[[:space:]]/}" ] ||
   fail "$version_input is required: set it to $version_choices (recommended for credentialed CI) or to 'latest'"
 exact_version='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$'
 if [ "$version" != latest ] && ! [[ "$version" =~ $exact_version ]]; then
-  fail "$version_input must be $version_choices or 0.0.50-rc.1 (recommended for credentialed CI), or 'latest'"
+  fail "$version_input must be $version_choices or 0.0.52-rc.1 (recommended for credentialed CI), or 'latest'"
 fi
 
 releases="${SETUP_SCY_TEST_RELEASES_URL:-https://scalary-binary-releases.s3.us-east-1.amazonaws.com/scy}"
@@ -70,6 +89,10 @@ if [ "$version" = latest ]; then
   version="$(curl -fsSL --retry 3 "$releases/latest-version" | tr -d '\r\n[:space:]')" ||
     fail "couldn't resolve the latest scy release"
   [[ "$version" =~ $exact_version ]] || fail "the latest scy release pointer doesn't hold an exact version"
+fi
+
+if version_before "$version" "$scy_min_version"; then
+  fail "scy $version is older than $scy_min_version, the first release that finds this job's organization from its workload identity. Use $scy_min_version or later, or 'latest'."
 fi
 
 # Every install is checked against the release's own SHA256SUMS. Objects under scy/<version>/ are
@@ -100,7 +123,6 @@ chmod 0755 "$bin/scy" "$bin/docker-credential-scy"
 echo "$bin" >>"$GITHUB_PATH"
 {
   echo "SCALARY_ACCOUNT_ID=$identity"
-  echo "SCALARY_ORG_ID=$org_id"
   echo "SCALARY_HOST=$host"
 } >>"$GITHUB_ENV"
 

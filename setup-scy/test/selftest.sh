@@ -25,6 +25,7 @@ cat >"$work/stage/scy" <<'STUB'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >"$SCY_STUB_LOG"
 printf 'SCALARY_ACCOUNT_ID=%s\nSCALARY_HOST=%s\n' "$SCALARY_ACCOUNT_ID" "$SCALARY_HOST" >>"$SCY_STUB_LOG"
+printf 'SCALARY_ORG_ID=%s\n' "${SCALARY_ORG_ID-unset}" >>"$SCY_STUB_LOG"
 STUB
 printf '#!/bin/sh\nexit 0\n' >"$work/stage/docker-credential-scy"
 chmod +x "$work/stage/scy" "$work/stage/docker-credential-scy"
@@ -39,15 +40,13 @@ action() {
   printf '%s  scy-9.9.9-linux-amd64.tar.gz\n' "$1" >"$work/releases/9.9.9/scy-9.9.9-SHA256SUMS"
 }
 
-org_id_fixture=scid_org_tam2ku7l8nap5rql5jvp6dpc5k
-
 run() {
   rm -rf "$work/runner" && mkdir -p "$work/runner/temp"
   : >"$work/runner/env" && : >"$work/runner/path" && : >"$work/scy.log"
   (cd "$work/runner" && env -i PATH="/usr/bin:/bin" HOME="$work/runner" RUNNER_TEMP="$work/runner/temp" \
     RUNNER_OS="${OS:-Linux}" RUNNER_ARCH="${ARCH:-X64}" GITHUB_ENV="$work/runner/env" GITHUB_PATH="$work/runner/path" \
     GITHUB_ACTION_PATH="$work/action" SETUP_SCY_TEST_RELEASES_URL="file://$work/releases" SCY_STUB_LOG="$work/scy.log" \
-    SETUP_SCY_ORG_ID="$org_id_fixture" SETUP_SCY_VERSION=9.9.9 "$@" bash "$work/action/setup.sh") >"$work/out" 2>&1
+    SETUP_SCY_VERSION=9.9.9 "$@" bash "$work/action/setup.sh") >"$work/out" 2>&1
 }
 
 installed() { [ -x "$work/runner/temp/setup-scy/bin/scy" ] && [ -x "$work/runner/temp/setup-scy/bin/docker-credential-scy" ]; }
@@ -88,8 +87,8 @@ installed && bad "installed a tampered archive" || pass "nothing installed from 
 # --- The version is required: an exact version or latest, with no default. A missing or malformed
 # value is refused before any download: the releases URL points nowhere, so a download would fail
 # with a different message.
-missing_msg="::error::version is required: set it to an exact version such as 0.0.50 (recommended for credentialed CI) or to 'latest'"
-malformed_msg="::error::version must be an exact version such as 0.0.50 or 0.0.50-rc.1 (recommended for credentialed CI), or 'latest'"
+missing_msg="::error::version is required: set it to an exact version such as 0.0.51 (recommended for credentialed CI) or to 'latest'"
+malformed_msg="::error::version must be an exact version such as 0.0.51 or 0.0.52-rc.1 (recommended for credentialed CI), or 'latest'"
 refused_before_download() {
   local want="$1" label="$2"
   shift 2
@@ -139,7 +138,7 @@ rm -f "$work/releases/latest-version"
 if OS=Windows run SETUP_SCY_IDENTITY=scid_wi_x; then bad "Windows accepted"; else pass "Windows refused"; fi
 
 # --- action.yml puts no expression in run: text; inputs reach the script only through env.
-if grep -n '\${{' "$here/action.yml" | grep -vE '^[0-9]+:        (SETUP_SCY_[A-Z]+: \$\{\{ inputs\.[a-z]+ \}\}|SETUP_SCY_ORG_ID: \$\{\{ inputs\.org-id \}\})$' | grep -q .; then
+if grep -n '\${{' "$here/action.yml" | grep -vE '^[0-9]+:        SETUP_SCY_[A-Z]+: \$\{\{ inputs\.[a-z]+ \}\}$' | grep -q .; then
   bad "action.yml has an expression outside the env mapping"
 else
   pass "action.yml expressions only in env"
@@ -186,37 +185,55 @@ if run SETUP_SCY_IDENTITY=scid_wi_x SETUP_SCY_VERSION='9.9.9;id'; then bad "vers
 fi
 identity_fixture=scid_wi_756750k975uol2bkch5t5ci8p0
 
-test_setup_scy_requires_org_id() {
-  if run SETUP_SCY_IDENTITY="$identity_fixture" SETUP_SCY_ORG_ID=''; then bad "missing org id accepted"; else pass "missing org id refused"; fi
-  local want="::error::Name the organization this job builds for: the setup-scy step's \`org-id\` input, or SCALARY_ORG_ID. The organization's Settings page shows it. Missing: SCALARY_ORG_ID."
-  grep -qxF "$want" "$work/out" >/dev/null && pass "missing org id gets id-only message" || bad "missing org id gets id-only message"
-  [ ! -s "$work/runner/env" ] && pass "missing org id leaves GITHUB_ENV empty" || bad "missing org id wrote GITHUB_ENV"
-  installed && bad "installed without org id" || pass "nothing installed without org id"
+test_setup_scy_identity_host_version_only() {
+  action "$good"
+  run SETUP_SCY_IDENTITY="$identity_fixture" SETUP_SCY_VERSION=9.9.9 SETUP_SCY_ORG_ID=scid_org_tam2ku7l8nap5rql5jvp6dpc5k && pass "identity-only setup accepted" || bad "identity-only setup refused: $(cat "$work/out")"
+  grep -q '^SCALARY_ORG_ID=' "$work/runner/env" && bad "org id exported" || pass "no org id exported, even when SETUP_SCY_ORG_ID is set"
+  grep -q '^SCALARY_ORG_NAME=' "$work/runner/env" && bad "org name exported" || pass "no org name exported"
+  grep -qE '^  org-(id|name):' "$here/action.yml" && bad "org input retained" || pass "no org input"
+  grep -q 'SETUP_SCY_ORG_ID' "$here/action.yml" "$here/setup.sh" && bad "SETUP_SCY_ORG_ID still read" || pass "SETUP_SCY_ORG_ID not read"
 }
 
-test_setup_scy_exports_only_org_id() {
-  run SETUP_SCY_IDENTITY="$identity_fixture" SETUP_SCY_ORG_ID="$org_id_fixture" && pass "id-only setup accepted" || bad "id-only setup refused"
-  grep -qxF "SCALARY_ORG_ID=$org_id_fixture" "$work/runner/env" >/dev/null && pass "org id exported" || bad "org id not exported"
-  grep -q '^SCALARY_ORG_NAME=' "$work/runner/env" >/dev/null && bad "org name exported" || pass "org name not exported"
-  grep -q '^  org-name:' "$here/action.yml" >/dev/null && bad "org-name input retained" || pass "no org-name input"
+test_setup_scy_refuses_version_before_org_derivation() {
+  action "$good"
+  sed -i.bak 's/^scy_min_version=0\.0\.51$/scy_min_version=9.9.9/' "$work/action/setup.sh"
+  local want="::error::scy 9.9.8 is older than 9.9.9, the first release that finds this job's organization from its workload identity. Use 9.9.9 or later, or 'latest'."
+  refused_before_download "$want" "version below floor" SETUP_SCY_VERSION=9.9.8
+  refused_before_download "${want/9.9.8/9.9.9-rc.1}" "candidate below floor" SETUP_SCY_VERSION=9.9.9-rc.1
+  if run SETUP_SCY_IDENTITY="$identity_fixture" SETUP_SCY_VERSION=9.9.10; then bad "missing 9.9.10 release installed"; else
+    grep -qxF '::error::couldn'"'"'t download the checksums for scy 9.9.10' "$work/out" &&
+      pass "9.9.10 passes the floor numerically" || bad "9.9.10 compared as text: $(cat "$work/out")"
+  fi
+  run SETUP_SCY_IDENTITY="$identity_fixture" SETUP_SCY_VERSION=9.9.9 && installed && pass "the floor itself installs" || bad "floor version: $(cat "$work/out")"
+  printf '9.9.8\n' >"$work/releases/latest-version"
+  if run SETUP_SCY_IDENTITY="$identity_fixture" SETUP_SCY_VERSION=latest; then
+    bad "latest below floor accepted"
+  else
+    grep -qxF "$want" "$work/out" && [ ! -s "$work/runner/env" ] && ! installed &&
+      pass "latest below floor refused" || bad "latest floor refusal: $(cat "$work/out")"
+  fi
 }
 
-test_setup_scy_rejects_org_id_control_characters() {
-  if run SETUP_SCY_IDENTITY="$identity_fixture" SETUP_SCY_ORG_ID=$'valid\r'; then bad "org id CR accepted"; else pass "org id CR refused"; fi
-  [ ! -s "$work/runner/env" ] && pass "CR leaves GITHUB_ENV empty" || bad "CR wrote GITHUB_ENV"
-  if run SETUP_SCY_IDENTITY="$identity_fixture" SETUP_SCY_ORG_ID=$'valid\n'; then bad "org id LF accepted"; else pass "org id LF refused"; fi
-  [ ! -s "$work/runner/env" ] && pass "LF leaves GITHUB_ENV empty" || bad "LF wrote GITHUB_ENV"
+test_monorepo_two_bundle_steps_write_no_org_id() {
+  action "$good"
+  run SETUP_SCY_IDENTITY="$identity_fixture" SETUP_SCY_VERSION=9.9.9 || { bad "setup for the monorepo job failed: $(cat "$work/out")"; return; }
+  local app line
+  local -a job_env
+  mapfile -t job_env <"$work/runner/env"
+  for app in a b; do
+    : >"$work/scy.log"
+    (cd "$work/runner" && env -i PATH="$work/runner/temp/setup-scy/bin:/usr/bin:/bin" SCY_STUB_LOG="$work/scy.log" \
+      "${job_env[@]}" scy bundle --app "$app") || bad "scy bundle --app $app failed"
+    grep -qx "bundle --app $app" "$work/scy.log" && pass "scy bundle --app $app ran" || bad "scy log for $app: $(cat "$work/scy.log")"
+    grep -qx "SCALARY_ACCOUNT_ID=$identity_fixture" "$work/scy.log" && pass "app $app signs in as the one identity" || bad "identity for $app: $(cat "$work/scy.log")"
+    line="$(grep '^SCALARY_ORG_ID=' "$work/scy.log" || true)"
+    [ "$line" = 'SCALARY_ORG_ID=unset' ] && pass "app $app sees no org id" || bad "app $app saw $line"
+  done
 }
 
-test_setup_scy_trims_org_id() {
-  run SETUP_SCY_IDENTITY="$identity_fixture" SETUP_SCY_ORG_ID="  $org_id_fixture  " && pass "trimmed org id accepted" || bad "trimmed org id refused"
-  grep -qxF "SCALARY_ORG_ID=$org_id_fixture" "$work/runner/env" >/dev/null && pass "org id trimmed" || bad "org id not trimmed"
-}
-
-test_setup_scy_requires_org_id
-test_setup_scy_exports_only_org_id
-test_setup_scy_rejects_org_id_control_characters
-test_setup_scy_trims_org_id
+test_setup_scy_identity_host_version_only
+test_setup_scy_refuses_version_before_org_derivation
+test_monorepo_two_bundle_steps_write_no_org_id
 
 if [ "$failures" -ne 0 ]; then
   echo "$failures check(s) failed"

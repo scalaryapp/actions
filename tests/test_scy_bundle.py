@@ -24,11 +24,11 @@ ACTION = Path(__file__).resolve().parents[1] / "scy-bundle/action.yml"
 INPUT = re.compile(r"\$\{\{\s*inputs\.([\w-]+)\s*\}\}")
 RELEASES = "https://scalary-binary-releases.s3.us-east-1.amazonaws.com/scy"
 MISSING_VERSION = (
-    "::error::scy-version is required: set it to an exact version such as 0.0.50 "
+    "::error::scy-version is required: set it to an exact version such as 0.0.51 "
     "(recommended for credentialed CI) or to 'latest'"
 )
 MALFORMED_VERSION = (
-    "::error::scy-version must be an exact version such as 0.0.50 or 0.0.50-rc.1 "
+    "::error::scy-version must be an exact version such as 0.0.51 or 0.0.52-rc.1 "
     "(recommended for credentialed CI), or 'latest'"
 )
 MALFORMED_VALUES = (
@@ -52,7 +52,7 @@ def defaults(action):
         "org-id": "fixture-org",
         "org-name": "Fixture Org",
         "token": "synthetic-value",
-        "scy-version": "0.0.1",
+        "scy-version": "9.9.9",
     }
 
 
@@ -98,7 +98,7 @@ class ActionTest(unittest.TestCase):
                   "    source = os.environ['SCY_TEST_CHECKSUMS'] if url.endswith('SHA256SUMS') else os.environ['SCY_TEST_ARCHIVE']\n"
                   "    shutil.copyfile(source, output)\n"
                   "else:\n"
-                  "    print('0.0.1')\n")
+                  "    print('9.9.9')\n")
         fixture = self.root / "fixture"
         fixture.mkdir()
         for name in ("scy", "docker-credential-scy"):
@@ -109,7 +109,7 @@ class ActionTest(unittest.TestCase):
             for path in fixture.iterdir():
                 archive.add(path, arcname=path.name)
         digest = hashlib.sha256((self.root / "scy.tar.gz").read_bytes()).hexdigest()
-        (self.root / "SHA256SUMS").write_text(f"{digest}  scy-0.0.1-linux-amd64.tar.gz\n")
+        (self.root / "SHA256SUMS").write_text(f"{digest}  scy-9.9.9-linux-amd64.tar.gz\n")
         (self.root / "setup-scy").mkdir()
         (self.root / "scy-bundle").mkdir()
         shutil.copy(ACTION, self.root / "scy-bundle/action.yml")
@@ -140,7 +140,7 @@ class ActionTest(unittest.TestCase):
     def config(self):
         return tomllib.loads((self.home / ".scalary/scalary-cli.toml").read_text())
 
-    def workload_setup(self, scy_version="0.0.1"):
+    def workload_setup(self, scy_version="9.9.9"):
         self.inputs = {
             "identity": "scid_wi_756750k975uol2bkch5t5ci8p0",
             "org-id": "scid_org_tam2ku7l8nap5rql5jvp6dpc5k",
@@ -154,7 +154,7 @@ class ActionTest(unittest.TestCase):
         (setup / "setup.sh").write_text(
             'set -euo pipefail\n'
             'test "$GITHUB_ACTION_PATH" -ef "$(dirname "$0")"\n'
-            'printf "%s\n" "$SETUP_SCY_IDENTITY" "$SETUP_SCY_ORG_ID" '
+            'printf "%s\n" "$SETUP_SCY_IDENTITY" "${SETUP_SCY_ORG_ID-unset}" '
             '"$SETUP_SCY_HOST" "$SETUP_SCY_VERSION" "$SETUP_SCY_VERSION_INPUT" > "$SCY_TEST_MARKER"\n'
         )
         return {
@@ -163,7 +163,7 @@ class ActionTest(unittest.TestCase):
             "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "unused",
         }
 
-    def real_workload_setup(self, scy_version="0.0.1"):
+    def real_workload_setup(self, scy_version="9.9.9"):
         setup = self.root / "setup-scy"
         job = self.workload_setup(scy_version)
         shutil.copy(ACTION.parent.parent / "setup-scy/setup.sh", setup / "setup.sh")
@@ -179,7 +179,6 @@ class ActionTest(unittest.TestCase):
 
     def test_workload_mode_routes_to_shared_setup_without_a_remote(self):
         self.assertIn("identity", self.action["inputs"])
-        self.assertTrue(self.action["inputs"]["org-id"]["required"])
         self.assertEqual(self.action["inputs"]["host"]["default"], "scalary.com")
         steps = {step["name"]: step for step in self.action["runs"]["steps"]}
         self.assertEqual(steps["Set up workload identity"]["if"], "inputs.identity != ''")
@@ -190,10 +189,29 @@ class ActionTest(unittest.TestCase):
 
         self.assert_success(self.run_step("Set up workload identity", self.workload_setup()))
         self.assertEqual(self.marker.read_text().splitlines(), [
-            self.inputs["identity"], self.inputs["org-id"], self.inputs["host"], "0.0.1",
+            self.inputs["identity"], "unset", self.inputs["host"], "9.9.9",
             "scy-version",
         ])
         self.assertFalse((self.home / ".scalary").exists())
+
+    def test_scy_bundle_identity_does_not_forward_org_id(self):
+        step = next(s for s in self.action["runs"]["steps"] if s["name"] == "Set up workload identity")
+        self.assertNotIn("SETUP_SCY_ORG_ID", step["env"])
+        self.assertEqual(step["env"]["SETUP_SCY_VERSION"], "${{ inputs.scy-version }}")
+        job = self.workload_setup()
+        self.inputs["org-id"] = "scid_org_tam2ku7l8nap5rql5jvp6dpc5k"
+        self.assert_success(self.run_step("Set up workload identity", job))
+        self.assertEqual(self.marker.read_text().splitlines(), [
+            self.inputs["identity"], "unset", self.inputs["host"], "9.9.9", "scy-version",
+        ])
+
+    def test_scy_bundle_service_account_keeps_optional_org_id(self):
+        org_id = self.action["inputs"]["org-id"]
+        self.assertFalse(org_id["required"])
+        self.assertTrue(org_id["description"].startswith("Service-account sign-in only."))
+        self.inputs["auth-type"] = "token"
+        self.assert_success(self.run_step("Configure Scalary remote"))
+        self.assertEqual(self.config()["scalary"]["remotes"]["ci"]["org_id"], "fixture-org")
 
     def test_workload_mode_refuses_missing_id_token_permission(self):
         for missing in ("ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_ID_TOKEN_REQUEST_TOKEN"):
@@ -432,16 +450,16 @@ class ActionTest(unittest.TestCase):
     def test_exact_version_verifies_against_release_sha256sums(self):
         self.assert_success(self.run_step("Install scy"))
         self.assertEqual(self.curl_urls(), [
-            f"{RELEASES}/0.0.1/scy-0.0.1-SHA256SUMS",
-            f"{RELEASES}/0.0.1/scy-0.0.1-linux-amd64.tar.gz",
+            f"{RELEASES}/9.9.9/scy-9.9.9-SHA256SUMS",
+            f"{RELEASES}/9.9.9/scy-9.9.9-linux-amd64.tar.gz",
         ])
 
     def test_workload_exact_version_verifies_against_release_sha256sums(self):
         result = self.run_step("Set up workload identity", self.real_workload_setup())
         self.assert_success(result)
         self.assertEqual(self.curl_urls(), [
-            f"{RELEASES}/0.0.1/scy-0.0.1-SHA256SUMS",
-            f"{RELEASES}/0.0.1/scy-0.0.1-linux-amd64.tar.gz",
+            f"{RELEASES}/9.9.9/scy-9.9.9-SHA256SUMS",
+            f"{RELEASES}/9.9.9/scy-9.9.9-linux-amd64.tar.gz",
         ])
         self.assertEqual((self.root / "GITHUB_PATH").read_text().count("setup-scy/bin"), 1)
         self.assertEqual((self.root / "GITHUB_ENV").read_text().count("SCALARY_ACCOUNT_ID="), 1)
@@ -451,8 +469,8 @@ class ActionTest(unittest.TestCase):
         self.assert_success(self.run_step("Install scy"))
         self.assertEqual(self.curl_urls(), [
             f"{RELEASES}/latest-version",
-            f"{RELEASES}/0.0.1/scy-0.0.1-SHA256SUMS",
-            f"{RELEASES}/0.0.1/scy-0.0.1-linux-amd64.tar.gz",
+            f"{RELEASES}/9.9.9/scy-9.9.9-SHA256SUMS",
+            f"{RELEASES}/9.9.9/scy-9.9.9-linux-amd64.tar.gz",
         ])
 
     def test_workload_latest_resolves_through_latest_version(self):
@@ -460,8 +478,8 @@ class ActionTest(unittest.TestCase):
         self.assert_success(result)
         self.assertEqual(self.curl_urls(), [
             f"{RELEASES}/latest-version",
-            f"{RELEASES}/0.0.1/scy-0.0.1-SHA256SUMS",
-            f"{RELEASES}/0.0.1/scy-0.0.1-linux-amd64.tar.gz",
+            f"{RELEASES}/9.9.9/scy-9.9.9-SHA256SUMS",
+            f"{RELEASES}/9.9.9/scy-9.9.9-linux-amd64.tar.gz",
         ])
 
     def test_malformed_latest_pointer_fails_before_release_download(self):
@@ -482,12 +500,12 @@ class ActionTest(unittest.TestCase):
 
     def test_prerelease_version_is_accepted(self):
         digest = hashlib.sha256((self.root / "scy.tar.gz").read_bytes()).hexdigest()
-        (self.root / "SHA256SUMS").write_text(f"{digest}  scy-0.0.1-rc.1-linux-amd64.tar.gz\n")
-        self.inputs["scy-version"] = "0.0.1-rc.1"
+        (self.root / "SHA256SUMS").write_text(f"{digest}  scy-9.9.9-rc.1-linux-amd64.tar.gz\n")
+        self.inputs["scy-version"] = "9.9.9-rc.1"
         self.assert_success(self.run_step("Install scy"))
-        result = self.run_step("Set up workload identity", self.real_workload_setup("0.0.1-rc.1"))
+        result = self.run_step("Set up workload identity", self.real_workload_setup("9.9.9-rc.1"))
         self.assert_success(result)
-        self.assertIn("/scy/0.0.1-rc.1/", (self.root / "curl.log").read_text())
+        self.assertIn("/scy/9.9.9-rc.1/", (self.root / "curl.log").read_text())
 
     def test_scy_install_verifies_the_checksum_and_installs_both_binaries(self):
         installed = self.root / "installed"
@@ -501,11 +519,11 @@ class ActionTest(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in installed.iterdir()), ["docker-credential-scy", "scy"])
 
     def test_checksum_mismatch_fails_without_installing(self):
-        (self.root / "SHA256SUMS").write_text("0" * 64 + "  scy-0.0.1-linux-amd64.tar.gz\n")
+        (self.root / "SHA256SUMS").write_text("0" * 64 + "  scy-9.9.9-linux-amd64.tar.gz\n")
         installed = self.root / "installed"
         self.stub("sudo", "import os\nfrom pathlib import Path\n"
                   "Path(os.environ['SCY_TEST_INSTALLED']).mkdir(exist_ok=True)\n")
-        for version in ("0.0.1", "latest"):
+        for version in ("9.9.9", "latest"):
             with self.subTest(version=version):
                 self.inputs["scy-version"] = version
                 result = self.run_step("Install scy", {"SCY_TEST_INSTALLED": str(installed)})
@@ -517,10 +535,10 @@ class ActionTest(unittest.TestCase):
 
     def test_sha256sums_without_the_archive_fails(self):
         digest = hashlib.sha256((self.root / "scy.tar.gz").read_bytes()).hexdigest()
-        (self.root / "SHA256SUMS").write_text(f"{digest}  scy-0.0.1-darwin-arm64.zip\n")
+        (self.root / "SHA256SUMS").write_text(f"{digest}  scy-9.9.9-darwin-arm64.zip\n")
         result = self.run_step("Install scy")
         self.assertNotEqual(result.returncode, 0)
-        self.assertNotIn(f"{RELEASES}/0.0.1/scy-0.0.1-linux-amd64.tar.gz", self.curl_urls())
+        self.assertNotIn(f"{RELEASES}/9.9.9/scy-9.9.9-linux-amd64.tar.gz", self.curl_urls())
         result = self.run_step("Set up workload identity", self.real_workload_setup())
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse((self.root / "GITHUB_PATH").exists())

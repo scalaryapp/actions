@@ -12,7 +12,7 @@ You choose the `scy` release with the required `version` input. See
 [Choosing the scy release](#choosing-the-scy-release).
 
 Copy the workload identity from the app's Source settings into the `identity`
-input. Supply the organization ID from the organization's Settings page as `org-id`.
+input.
 
 ```yaml
 name: Bundle
@@ -32,10 +32,25 @@ jobs:
       - uses: scalaryapp/actions/setup-scy@v1
         with:
           identity: scid_wi_...
-          org-id: ${{ vars.SCALARY_ORG_ID }}
-          version: 0.0.50
+          version: 0.0.51
       - run: scy bundle --app api
 ```
+
+A monorepo signs in once and bundles each app:
+
+```yaml
+    steps:
+      - uses: actions/checkout@v4
+      - uses: scalaryapp/actions/setup-scy@v1
+        with:
+          identity: scid_wi_...
+          version: 0.0.51
+      - run: scy bundle --app a
+      - run: scy bundle --app b
+```
+
+The job's workload identity determines the organization, so there is no organization input. Each app's Source
+settings must allow builds by the same workload identity.
 
 The job needs `id-token: write`: that is how it gets the GitHub ID token it
 signs in with.
@@ -45,9 +60,8 @@ signs in with.
 | Input | Required | Default | Description |
 | --- | --- | --- | --- |
 | `identity` | yes | — | The workload identity this job signs in as, shown in the app's Source settings. |
-| `org-id` | yes | — | The ID of the Scalary organization this job builds for, shown on the organization's Settings page. |
 | `host` | no | `scalary.com` | The Scalary host to sign in to. |
-| `version` | yes | — | The `scy` release to install: an exact version such as `0.0.50` or `0.0.50-rc.1`, or `latest`. See [Choosing the scy release](#choosing-the-scy-release). |
+| `version` | yes | — | The `scy` release to install: an exact version such as `0.0.51` or `0.0.52-rc.1`, or `latest`. See [Choosing the scy release](#choosing-the-scy-release). |
 
 ### Compatibility
 
@@ -61,8 +75,7 @@ commit.
 
 ### Quick start (workload identity)
 
-Copy the workload identity ID from your app's Source settings and the
-organization ID from your organization's Settings page. Use a fresh runner.
+Copy the workload identity ID from your app's Source settings. Use a fresh runner.
 The action installs a checksum-verified version of scy and signs in with the
 job's GitHub ID token. Your organization must have workload identity builds
 enabled.
@@ -73,9 +86,9 @@ persistent self-hosted runner can retain this configuration between jobs.
 GitHub withholds ID tokens from forked pull requests, so those jobs cannot
 sign in with a workload identity.
 
-`scy-bundle` passes `identity` and `org-id` to `setup-scy`. If an error
-mentions the setup-scy step's inputs, check those inputs on your `scy-bundle`
-step. You choose the `scy` release with the required `scy-version` input, in
+`scy-bundle` passes `identity`, `host` and the required `scy-version` to `setup-scy`.
+If an error mentions the setup-scy step's inputs, check those inputs on your
+`scy-bundle` step. You choose the `scy` release with the required `scy-version` input, in
 either sign-in mode. See [Choosing the scy release](#choosing-the-scy-release).
 
 ```yaml
@@ -98,8 +111,7 @@ jobs:
       - uses: scalaryapp/actions/scy-bundle@main
         with:
           identity: ${{ vars.SCALARY_WORKLOAD_IDENTITY_ID }}
-          org-id: ${{ vars.SCALARY_ORG_ID }}
-          scy-version: 0.0.50
+          scy-version: 0.0.51
 ```
 
 ### Inputs
@@ -107,7 +119,7 @@ jobs:
 | Input | Required | Default | Description |
 | --- | --- | --- | --- |
 | `identity` | workload identity only | — | Workload identity ID from your app's Source settings. Use an ephemeral runner with a fresh Scalary CLI configuration. |
-| `org-id` | yes | — | Scalary organisation ID. |
+| `org-id` | service-account only | — | Service-account sign-in only. Scalary organisation ID. |
 | `account-id` | service account only¹ | — | Scalary account ID. |
 | `org-name` | service account only | — | Scalary organisation name. |
 | `user-id` | no | — | Service-account sign-in only. Deprecated. Use `account-id`. |
@@ -115,7 +127,7 @@ jobs:
 | `token` | no | — | Service-account sign-in only. Scalary access token. Used for `auth-type: token`, or for `auth-type: auto` when the job has no OIDC permission. |
 | `app` | no | repository name | Application name to bundle under. |
 | `host` | no | `scalary.com` | Scalary remote host. |
-| `scy-version` | yes | — | The `scy` release to install: an exact version such as `0.0.50` or `0.0.50-rc.1`, or `latest`. See [Choosing the scy release](#choosing-the-scy-release). |
+| `scy-version` | yes | — | The `scy` release to install: an exact version such as `0.0.51` or `0.0.52-rc.1`, or `latest`. See [Choosing the scy release](#choosing-the-scy-release). |
 | `extra-args` | no | — | Extra arguments passed to `scy bundle`, e.g. `--push-bundle=false --docker-registry-host "nscr.io/..."`. Uses shell-style quoting and leaves variables, globs, and command substitutions literal. |
 
 ¹ For service-account sign-in, either `account-id` or the deprecated `user-id` must be set.
@@ -148,7 +160,7 @@ jobs:
           account-id: ${{ vars.SCALARY_ACCOUNT_ID }}
           org-id: ${{ vars.SCALARY_ORG_ID }}
           org-name: ${{ vars.SCALARY_ORG_NAME }}
-          scy-version: 0.0.50
+          scy-version: 0.0.51
 ```
 
 The [Continuous Integration guide](https://docs.scalary.com/guides/ci-bundling)
@@ -172,7 +184,7 @@ organisation so Scalary trusts its OIDC tokens, and setting the `vars` above.
           account-id: ${{ vars.SCALARY_ACCOUNT_ID }}
           org-id: ${{ vars.SCALARY_ORG_ID }}
           org-name: ${{ vars.SCALARY_ORG_NAME }}
-          scy-version: 0.0.50
+          scy-version: 0.0.51
   ```
 
   Service-account OIDC avoids storing, rotating, and revoking secrets.
@@ -187,8 +199,10 @@ Both actions require you to name the `scy` release they install: `version` on
 `setup-scy`, `scy-version` on `scy-bundle`. There is no default, so the choice
 is always visible in your workflow.
 
-- **An exact version**, such as `0.0.50` or a release candidate such as
-  `0.0.50-rc.1`. The job installs the same `scy` on every run until you change
+Workload identity sign-in requires scy 0.0.51 or later, even when you choose `latest`.
+
+- **An exact version**, such as `0.0.51` or a release candidate such as
+  `0.0.52-rc.1`. The job installs the same `scy` on every run until you change
   the value. Use this for any job that holds credentials or pushes images, and
   upgrade by changing the version in a reviewed pull request.
 - **`latest`**, the newest published release. The job picks up each new release
@@ -201,7 +215,7 @@ archive against it before it installs anything.
 A missing or malformed value stops the job before anything is downloaded:
 
 ```text
-::error::scy-version is required: set it to an exact version such as 0.0.50 (recommended for credentialed CI) or to 'latest'
+::error::scy-version is required: set it to an exact version such as 0.0.51 (recommended for credentialed CI) or to 'latest'
 ```
 
 Scalary's internal CI, which holds credentials, must use an exact version and
