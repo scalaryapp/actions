@@ -29,11 +29,13 @@ jobs:
       id-token: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: scalaryapp/actions/setup-scy@v1
         with:
           identity: scid_wi_...
           version: 0.0.51
-      - run: scy bundle --app api
+      - run: scy bundle --app api --revision ${{ github.event.pull_request.head.sha || github.sha }}
 ```
 
 A monorepo signs in once and bundles each app:
@@ -41,12 +43,14 @@ A monorepo signs in once and bundles each app:
 ```yaml
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: scalaryapp/actions/setup-scy@v1
         with:
           identity: scid_wi_...
           version: 0.0.51
-      - run: scy bundle --app a
-      - run: scy bundle --app b
+      - run: scy bundle --app a --revision ${{ github.event.pull_request.head.sha || github.sha }}
+      - run: scy bundle --app b --revision ${{ github.event.pull_request.head.sha || github.sha }}
 ```
 
 The job's workload identity determines the organization, so there is no organization input. Each app's Source
