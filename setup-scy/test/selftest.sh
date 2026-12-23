@@ -26,8 +26,15 @@ cat >"$work/stage/scy" <<'STUB'
 printf '%s\n' "$*" >"$SCY_STUB_LOG"
 printf 'SCALARY_ACCOUNT_ID=%s\nSCALARY_HOST=%s\n' "$SCALARY_ACCOUNT_ID" "$SCALARY_HOST" >>"$SCY_STUB_LOG"
 printf 'SCALARY_ORG_ID=%s\n' "${SCALARY_ORG_ID-unset}" >>"$SCY_STUB_LOG"
+printf 'HOME=%s\nDOCKER_CONFIG=%s\n' "${HOME-unset}" "${DOCKER_CONFIG-unset}" >>"$SCY_STUB_LOG"
+# scy uses a saved active remote ahead of the identity, so record whether its HOME holds a saved config.
+if [ -e "${HOME-}/.scalary/scalary-cli.toml" ]; then echo 'saved config: present'; else echo 'saved config: none'; fi >>"$SCY_STUB_LOG"
 STUB
-printf '#!/bin/sh\nexit 0\n' >"$work/stage/docker-credential-scy"
+cat >"$work/stage/docker-credential-scy" <<'STUB'
+#!/usr/bin/env bash
+printf 'docker-credential-scy %s\nHOME=%s\nDOCKER_CONFIG=%s\n' "$*" "${HOME-unset}" "${DOCKER_CONFIG-unset}" >"$SCY_STUB_LOG"
+if [ -e "${HOME-}/.scalary/scalary-cli.toml" ]; then echo 'saved config: present'; else echo 'saved config: none'; fi >>"$SCY_STUB_LOG"
+STUB
 chmod +x "$work/stage/scy" "$work/stage/docker-credential-scy"
 tar -C "$work/stage" -czf "$work/releases/9.9.9/scy-9.9.9-linux-amd64.tar.gz" scy docker-credential-scy
 good="$(sha "$work/releases/9.9.9/scy-9.9.9-linux-amd64.tar.gz")"
@@ -40,16 +47,26 @@ action() {
   printf '%s  scy-9.9.9-linux-amd64.tar.gz\n' "$1" >"$work/releases/9.9.9/scy-9.9.9-SHA256SUMS"
 }
 
+# run runs setup.sh on a fresh runner. With KEEP=job it runs a later setup-scy step of the same job
+# instead: the runner, its HOME and the GITHUB_ENV and GITHUB_PATH files stay.
 run() {
-  rm -rf "$work/runner" && mkdir -p "$work/runner/temp"
-  : >"$work/runner/env" && : >"$work/runner/path" && : >"$work/scy.log"
+  if [ "${KEEP:-}" != job ]; then
+    rm -rf "$work/runner" && mkdir -p "$work/runner/temp"
+    : >"$work/runner/env" && : >"$work/runner/path"
+  fi
+  : >"$work/scy.log"
   (cd "$work/runner" && env -i PATH="/usr/bin:/bin" HOME="$work/runner" RUNNER_TEMP="$work/runner/temp" \
     RUNNER_OS="${OS:-Linux}" RUNNER_ARCH="${ARCH:-X64}" GITHUB_ENV="$work/runner/env" GITHUB_PATH="$work/runner/path" \
     GITHUB_ACTION_PATH="$work/action" SETUP_SCY_TEST_RELEASES_URL="file://$work/releases" SCY_STUB_LOG="$work/scy.log" \
     SETUP_SCY_VERSION=9.9.9 "$@" bash "$work/action/setup.sh") >"$work/out" 2>&1
 }
 
-installed() { [ -x "$work/runner/temp/setup-scy/bin/scy" ] && [ -x "$work/runner/temp/setup-scy/bin/docker-credential-scy" ]; }
+installed() {
+  local name
+  for name in scy docker-credential-scy; do
+    [ -x "$work/runner/temp/setup-scy/bin/$name" ] && [ -x "$work/runner/temp/setup-scy/libexec/$name" ] || return 1
+  done
+}
 
 # --- An exact release installs, the identity is exported, and Docker is configured.
 action "$good"
@@ -164,7 +181,7 @@ with zipfile.ZipFile(sys.argv[1], "w") as z:
   esac
   sha "$work/releases/9.9.9/$name"
 }
-platform_installed() { installed && grep -qF "# $1" "$work/runner/temp/setup-scy/bin/docker-credential-scy"; }
+platform_installed() { installed && grep -qF "# $1" "$work/runner/temp/setup-scy/libexec/docker-credential-scy"; }
 
 platform_action scy-9.9.9-darwin-amd64.zip "$(platform_archive scy-9.9.9-darwin-amd64.zip)"
 OS=macOS run SETUP_SCY_IDENTITY=scid_wi_x && platform_installed scy-9.9.9-darwin-amd64.zip &&
@@ -231,9 +248,149 @@ test_monorepo_two_bundle_steps_write_no_org_id() {
   done
 }
 
+# An account saved on the runner with scy auth login: its active remote would sign scy in ahead of the
+# workload identity if scy read the runner's ~/.scalary.
+saved_account='[scalary]
+active_remote = "saved"
+
+[scalary.remotes]
+[scalary.remotes.saved]
+name = "saved"
+host = "saved.scalary.test"
+account_id = "scid_user_saved"
+'
+
+save_account() {
+  mkdir -p "$work/runner/.scalary" && printf '%s' "$saved_account" >"$work/runner/.scalary/scalary-cli.toml"
+}
+
+saved_account_untouched() {
+  [ "$(cat "$work/runner/.scalary/scalary-cli.toml")" = "$(printf '%s' "$saved_account")" ] &&
+    [ ! -L "$work/runner/.scalary/scalary-cli.toml" ]
+}
+
+# later_step runs "$@" as a later step of the job: the runner's own HOME, PATH with GITHUB_PATH's
+# entries first, and GITHUB_ENV's variables, as the runner sets them. Extra variables go in STEP_ENV.
+later_step() {
+  local -a job_env job_path step_env=()
+  mapfile -t job_env <"$work/runner/env"
+  mapfile -t job_path <"$work/runner/path"
+  [ -n "${STEP_ENV:-}" ] && step_env=("$STEP_ENV")
+  : >"$work/scy.log"
+  (cd "$work/runner" && env -i PATH="$(IFS=:; echo "${job_path[*]}"):/usr/bin:/bin" HOME="$work/runner" \
+    SCY_STUB_LOG="$work/scy.log" "${job_env[@]}" ${step_env[@]+"${step_env[@]}"} "$@") >"$work/out" 2>&1
+}
+
+test_setup_scy_signs_in_as_the_identity_over_a_saved_account() {
+  action "$good"
+  rm -rf "$work/runner" && mkdir -p "$work/runner/temp" && save_account
+  : >"$work/runner/env" && : >"$work/runner/path"
+  KEEP=job run SETUP_SCY_IDENTITY="$identity_fixture" || { bad "setup-scy with a saved account failed: $(cat "$work/out")"; return; }
+  pass "setup-scy runs on a runner with a saved account"
+  grep -qx 'remote configure-docker' "$work/scy.log" && grep -qx "HOME=$work/runner/temp/setup-scy/home" "$work/scy.log" &&
+    pass "configure-docker runs with the job's own HOME" || bad "configure-docker: $(cat "$work/scy.log")"
+  grep -qx "SCALARY_ACCOUNT_ID=$identity_fixture" "$work/scy.log" &&
+    pass "configure-docker runs as the identity" || bad "configure-docker identity: $(cat "$work/scy.log")"
+  grep -qx "DOCKER_CONFIG=$work/runner/.docker" "$work/scy.log" &&
+    pass "configure-docker keeps the runner's Docker configuration" || bad "DOCKER_CONFIG: $(cat "$work/scy.log")"
+  saved_account_untouched && pass "the saved account is left as it was" || bad "the saved account changed"
+  [ ! -e "$work/runner/temp/setup-scy/home/.scalary/scalary-cli.toml" ] &&
+    pass "the job's HOME starts without the saved account" || bad "the saved account reached the job's HOME"
+  local job_home="$work/runner/temp/setup-scy/home"
+  [ "$({ stat -c %a "$job_home" || stat -f %Lp "$job_home"; } 2>/dev/null)" = 700 ] &&
+    pass "the job's HOME is private to the runner's user" || bad "the job's HOME mode"
+  grep -q 'saved' "$work/out" && bad "setup-scy mentioned the saved account: $(cat "$work/out")" || pass "setup-scy says nothing about the saved account"
+}
+
+test_later_steps_sign_in_as_the_identity() {
+  action "$good"
+  rm -rf "$work/runner" && mkdir -p "$work/runner/temp" && save_account
+  : >"$work/runner/env" && : >"$work/runner/path"
+  KEEP=job run SETUP_SCY_IDENTITY="$identity_fixture" || { bad "setup-scy failed: $(cat "$work/out")"; return; }
+  later_step scy bundle --app a || bad "a later scy step failed: $(cat "$work/out")"
+  grep -qx 'bundle --app a' "$work/scy.log" && grep -qx "HOME=$work/runner/temp/setup-scy/home" "$work/scy.log" &&
+    grep -qx "SCALARY_ACCOUNT_ID=$identity_fixture" "$work/scy.log" &&
+    pass "a later scy step signs in as the identity, not the saved account" || bad "later scy step: $(cat "$work/scy.log")"
+  later_step bash -c 'echo docker-registry.scalary.com | docker-credential-scy get' || bad "docker-credential-scy failed: $(cat "$work/out")"
+  grep -qx 'docker-credential-scy get' "$work/scy.log" && grep -qx "HOME=$work/runner/temp/setup-scy/home" "$work/scy.log" &&
+    grep -qx "DOCKER_CONFIG=$work/runner/.docker" "$work/scy.log" &&
+    pass "Docker's credential helper signs in as the identity too" || bad "docker-credential-scy: $(cat "$work/scy.log")"
+  STEP_ENV="DOCKER_CONFIG=$work/own-docker" later_step scy remote configure-docker || bad "scy with DOCKER_CONFIG failed"
+  grep -qx "DOCKER_CONFIG=$work/own-docker" "$work/scy.log" &&
+    pass "a job's own DOCKER_CONFIG is kept" || bad "DOCKER_CONFIG override: $(cat "$work/scy.log")"
+  KEEP=job run SETUP_SCY_IDENTITY="$identity_fixture" && grep -qx "HOME=$work/runner/temp/setup-scy/home" "$work/scy.log" &&
+    pass "a second setup-scy step in the same job signs in as the identity" || bad "second setup-scy step: $(cat "$work/out")"
+  later_step scy bundle --app b && grep -qx "HOME=$work/runner/temp/setup-scy/home" "$work/scy.log" &&
+    pass "scy after the second setup-scy step still signs in as the identity" || bad "scy after the second step: $(cat "$work/scy.log")"
+  saved_account_untouched && pass "the saved account is still as it was" || bad "the saved account changed"
+}
+
+test_wrappers_quote_the_runner_temp_path() {
+  action "$good"
+  local temp="$work/runner/te mp \$(touch $work/pwned3)"
+  rm -rf "$work/runner" && mkdir -p "$temp"
+  : >"$work/runner/env" && : >"$work/runner/path"
+  KEEP=job run SETUP_SCY_IDENTITY="$identity_fixture" RUNNER_TEMP="$temp" || { bad "setup-scy with an odd RUNNER_TEMP failed: $(cat "$work/out")"; return; }
+  grep -qxF "HOME=$temp/setup-scy/home" "$work/scy.log" && [ ! -e "$work/pwned3" ] &&
+    pass "the wrapper runs scy with an odd RUNNER_TEMP, as data" || bad "odd RUNNER_TEMP: $(cat "$work/scy.log")"
+}
+
+# A remote a step saved in the job's own scy configuration, as scy auth login does, and made active.
+job_saved_remote='[scalary]
+active_remote = "jobsaved"
+
+[scalary.remotes]
+[scalary.remotes.jobsaved]
+name = "jobsaved"
+host = "jobsaved.scalary.test"
+account_id = "scid_user_jobsaved"
+'
+
+test_a_new_identity_takes_precedence_over_a_remote_saved_in_the_job() {
+  action "$good"
+  rm -rf "$work/runner" && mkdir -p "$work/runner/temp" && save_account
+  : >"$work/runner/env" && : >"$work/runner/path"
+  local job_home="$work/runner/temp/setup-scy/home" identity_b=scid_wi_b0b0b0b0b0b0b0b0b0b0b0b0b0
+  KEEP=job run SETUP_SCY_IDENTITY="$identity_fixture" || { bad "setup-scy with identity A failed: $(cat "$work/out")"; return; }
+  mkdir -p "$job_home/.scalary" && printf '%s' "$job_saved_remote" >"$job_home/.scalary/scalary-cli.toml"
+  later_step scy deploy && grep -qx 'saved config: present' "$work/scy.log" &&
+    pass "a later step sees the remote it saved in the job" || bad "the job's saved remote: $(cat "$work/scy.log")"
+  KEEP=job run SETUP_SCY_IDENTITY="$identity_b" || { bad "setup-scy with identity B failed: $(cat "$work/out")"; return; }
+  grep -qx 'remote configure-docker' "$work/scy.log" && grep -qx "HOME=$job_home" "$work/scy.log" &&
+    grep -qx "SCALARY_ACCOUNT_ID=$identity_b" "$work/scy.log" && grep -qx 'saved config: none' "$work/scy.log" &&
+    pass "identity B's setup signs in with no saved remote ahead of it" || bad "identity B's setup: $(cat "$work/scy.log")"
+  grep -qxF "Installed scy 9.9.9; this job signs in as $identity_b" "$work/out" &&
+    pass "identity B's setup reports identity B" || bad "identity B's message: $(cat "$work/out")"
+  [ ! -e "$job_home/.scalary" ] && [ "$({ stat -c %a "$job_home" || stat -f %Lp "$job_home"; } 2>/dev/null)" = 700 ] &&
+    pass "identity B starts with an empty, private job HOME" || bad "the job's HOME after identity B: $(ls -la "$job_home")"
+  later_step scy bundle --app b && grep -qx "HOME=$job_home" "$work/scy.log" &&
+    grep -qx "SCALARY_ACCOUNT_ID=$identity_b" "$work/scy.log" && grep -qx 'saved config: none' "$work/scy.log" &&
+    pass "a later step signs in as identity B, not the job's saved remote" || bad "later step after identity B: $(cat "$work/scy.log")"
+  later_step bash -c 'echo docker-registry.scalary.com | docker-credential-scy get' &&
+    grep -qx "HOME=$job_home" "$work/scy.log" && grep -qx 'saved config: none' "$work/scy.log" &&
+    pass "Docker's credential helper signs in as identity B too" || bad "docker-credential-scy after identity B: $(cat "$work/scy.log")"
+  saved_account_untouched && pass "the runner's saved account is still as it was" || bad "the runner's saved account changed"
+}
+
+test_no_identity_leaves_a_saved_account_alone() {
+  action "$good"
+  rm -rf "$work/runner" && mkdir -p "$work/runner/temp" && save_account
+  : >"$work/runner/env" && : >"$work/runner/path"
+  if KEEP=job run SETUP_SCY_IDENTITY=; then bad "setup-scy without an identity accepted"; else
+    grep -qxF "$want_msg" "$work/out" && pass "no identity: scy's identity message, with a saved account present" || bad "no identity message: $(cat "$work/out")"
+  fi
+  saved_account_untouched && [ ! -s "$work/runner/env" ] && ! installed &&
+    pass "no identity: the saved account is left alone and nothing is installed" || bad "no identity changed the runner"
+}
+
 test_setup_scy_identity_host_version_only
 test_setup_scy_refuses_version_before_org_derivation
 test_monorepo_two_bundle_steps_write_no_org_id
+test_setup_scy_signs_in_as_the_identity_over_a_saved_account
+test_later_steps_sign_in_as_the_identity
+test_wrappers_quote_the_runner_temp_path
+test_a_new_identity_takes_precedence_over_a_remote_saved_in_the_job
+test_no_identity_leaves_a_saved_account_alone
 
 if [ "$failures" -ne 0 ]; then
   echo "$failures check(s) failed"

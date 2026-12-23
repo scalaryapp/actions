@@ -59,6 +59,17 @@ settings must allow builds by the same workload identity.
 The job needs `id-token: write`: that is how it gets the GitHub ID token it
 signs in with.
 
+After this step, `scy` and the Scalary Docker credential helper sign in as the
+workload identity, even on a runner that has a Scalary account saved with
+`scy auth login`. `setup-scy` leaves that saved account
+(`~/.scalary/scalary-cli.toml`) as it is. You can use `setup-scy` on persistent
+self-hosted runners, and in more than one step or job.
+
+If a later step saves a remote, for example with `scy auth login`, `scy` uses
+that remote until the next `setup-scy` step. Each `setup-scy` step signs in as
+the identity it names, whatever earlier steps saved, and anything saved this
+way lasts only for that job.
+
 ### Inputs
 
 | Input | Required | Default | Description |
@@ -79,14 +90,14 @@ commit.
 
 ### Quick start (workload identity)
 
-Copy the workload identity ID from your app's Source settings. Use a fresh runner.
+Copy the workload identity ID from your app's Source settings.
 The action installs a checksum-verified version of scy and signs in with the
 job's GitHub ID token. Your organization must have workload identity builds
 enabled.
 
-Use an ephemeral runner without a saved Scalary CLI configuration. Run
-`scy-bundle` before any step that creates a Scalary CLI configuration. A
-persistent self-hosted runner can retain this configuration between jobs.
+`scy-bundle` signs in through `setup-scy`, so the same applies: the job signs
+in as the workload identity even if the runner has a saved Scalary account, and
+that account is left as it is.
 GitHub withholds ID tokens from forked pull requests, so those jobs cannot
 sign in with a workload identity.
 
@@ -122,7 +133,7 @@ jobs:
 
 | Input | Required | Default | Description |
 | --- | --- | --- | --- |
-| `identity` | workload identity only | — | Workload identity ID from your app's Source settings. Use an ephemeral runner with a fresh Scalary CLI configuration. |
+| `identity` | workload identity only | — | Workload identity ID from your app's Source settings. |
 | `org-id` | service-account only | — | Service-account sign-in only. Scalary organisation ID. |
 | `account-id` | service account only¹ | — | Scalary account ID. |
 | `org-name` | service account only | — | Scalary organisation name. |
@@ -141,6 +152,10 @@ jobs:
 Leave `identity` unset for service-account sign-in. By default (`auth-type: auto`),
 the action uses service-account OIDC when the job can request a GitHub ID token.
 Grant the job `id-token: write`.
+
+This holds even if an earlier step in the same job signed in with a workload
+identity: the step signs in with the service account, and later `scy` steps use
+the service account too, until the next `setup-scy` step.
 
 ```yaml
 name: Bundle

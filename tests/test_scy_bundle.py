@@ -225,18 +225,143 @@ class ActionTest(unittest.TestCase):
                 self.assertFalse(self.marker.exists())
                 self.assertFalse((self.home / ".scalary").exists())
 
-    def test_workload_mode_refuses_preexisting_scy_config(self):
-        job = self.workload_setup()
+    # An account saved on the runner with scy auth login: its active remote would sign scy in ahead of
+    # the workload identity if scy read the runner's ~/.scalary.
+    SAVED_ACCOUNT = (
+        '[scalary]\nactive_remote = "saved"\n\n[scalary.remotes]\n[scalary.remotes.saved]\n'
+        'name = "saved"\nhost = "saved.scalary.test"\naccount_id = "scid_user_saved"\n'
+    )
+
+    def save_account(self):
         config = self.home / ".scalary/scalary-cli.toml"
-        config.parent.mkdir()
-        original = '[scalary]\nactive_remote = "existing"\n'
-        config.write_text(original)
+        config.parent.mkdir(exist_ok=True)
+        config.write_text(self.SAVED_ACCOUNT)
+        return config
+
+    def scy_logs_how_it_ran(self):
+        # The released scy and docker-credential-scy log their arguments, HOME, DOCKER_CONFIG and identity.
+        log = self.root / "scy.log"
+        fixture = self.root / "fixture"
+        for name in ("scy", "docker-credential-scy"):
+            (fixture / name).write_text(
+                "#!/bin/sh\n"
+                f'printf "%s|%s|%s|%s\\n" "{name} $*" "$HOME" "${{DOCKER_CONFIG-unset}}" '
+                '"${SCALARY_ACCOUNT_ID-unset}" >>"$SCY_TEST_LOG"\n'
+            )
+        with tarfile.open(self.root / "scy.tar.gz", "w:gz") as archive:
+            for path in fixture.iterdir():
+                archive.add(path, arcname=path.name)
+        digest = hashlib.sha256((self.root / "scy.tar.gz").read_bytes()).hexdigest()
+        (self.root / "SHA256SUMS").write_text(f"{digest}  scy-9.9.9-linux-amd64.tar.gz\n")
+        return {"SCY_TEST_LOG": str(log)}
+
+    def scy_runs(self):
+        log = self.root / "scy.log"
+        runs = [line.split("|") for line in log.read_text().splitlines()] if log.exists() else []
+        log.unlink(missing_ok=True)
+        return runs
+
+    def later_step(self, job):
+        # A later step of the job: GITHUB_PATH's entries first on PATH and GITHUB_ENV's variables, as
+        # the runner sets them, with the runner's own HOME. workload_setup set only the sign-in inputs.
+        self.inputs = defaults(self.action) | self.inputs
+        env = dict(line.split("=", 1) for line in (self.root / "GITHUB_ENV").read_text().splitlines())
+        path = (self.root / "GITHUB_PATH").read_text().splitlines()[::-1]
+        return env | {
+            "PATH": os.pathsep.join(path + [self.child_env["PATH"]]),
+            "RUNNER_TEMP": job["RUNNER_TEMP"],
+            "SCY_TEST_LOG": job["SCY_TEST_LOG"],
+        }
+
+    def test_workload_mode_signs_in_as_the_identity_over_a_saved_account(self):
+        config = self.save_account()
+        job = self.real_workload_setup() | self.scy_logs_how_it_ran()
+        identity = self.inputs["identity"]
+        job_home = str(self.root / "runner-temp/setup-scy/home")
+        docker = str(self.home / ".docker")
         result = self.run_step("Set up workload identity", job)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(result.stderr.strip(),
-                         "::error::Run scy-bundle on a fresh runner without a saved Scalary CLI configuration.")
-        self.assertEqual(config.read_text(), original)
-        self.assertFalse(self.marker.exists())
+        self.assert_success(result)
+        self.assertNotIn("saved", result.stdout + result.stderr)
+        self.assertEqual(self.scy_runs(), [["scy remote configure-docker", job_home, docker, identity]])
+        self.assert_success(self.run_step("Bundle", self.later_step(job)))
+        bundle = self.scy_runs()
+        self.assertEqual(len(bundle), 1)
+        self.assertTrue(bundle[0][0].startswith("scy bundle --app "))
+        self.assertEqual(bundle[0][1:], [job_home, docker, identity])
+        self.assertEqual(config.read_text(), self.SAVED_ACCOUNT)
+        self.assertFalse((Path(job_home) / ".scalary").exists())
+
+    def test_workload_mode_runs_twice_in_one_job_as_the_identity(self):
+        config = self.save_account()
+        job = self.real_workload_setup() | self.scy_logs_how_it_ran()
+        identity = self.inputs["identity"]
+        job_home = str(self.root / "runner-temp/setup-scy/home")
+        for _ in range(2):
+            self.assert_success(self.run_step("Set up workload identity", job))
+            self.assert_success(self.run_step("Bundle", self.later_step(job)))
+            runs = self.scy_runs()
+            self.assertEqual([run[0].split()[:2] for run in runs], [["scy", "remote"], ["scy", "bundle"]])
+            self.assertEqual({(run[1], run[3]) for run in runs}, {(job_home, identity)})
+        self.assertEqual(config.read_text(), self.SAVED_ACCOUNT)
+
+    def test_service_account_mode_runs_scy_with_the_runners_home(self):
+        # No identity: scy runs as it always has, with the runner's HOME, and nothing checks the saved
+        # configuration first.
+        self.save_account()
+        self.inputs["auth-type"] = "token"
+        self.assert_success(self.run_step("Configure Scalary remote"))
+        self.stub("scy", "import os\nfrom pathlib import Path\n"
+                  "Path(os.environ['SCY_TEST_MARKER']).write_text(os.environ['HOME'])\n")
+        self.assert_success(self.run_step("Bundle"))
+        self.assertEqual(self.marker.read_text(), str(self.home))
+
+    def test_service_account_step_after_a_workload_identity_runs_scy_as_before(self):
+        # A workload identity step, then a scy-bundle step with no identity. The service account's
+        # steps, and Docker's credential helper, run the same scy with the runner's own HOME and
+        # environment, so the service account's saved remote is the one scy uses.
+        job = self.real_workload_setup() | self.scy_logs_how_it_ran()
+        identity = self.inputs["identity"]
+        job_home = str(self.root / "runner-temp/setup-scy/home")
+        self.assert_success(self.run_step("Set up workload identity", job))
+        self.assertEqual([run[1] for run in self.scy_runs()], [job_home])
+
+        later = self.later_step(job)
+        self.inputs = defaults(self.action) | {"host": "example.invalid", "auth-type": "token"}
+        docker = self.home / ".docker/config.json"
+        docker.parent.mkdir()
+        docker.write_text('{"credHelpers": {"docker-registry.example.invalid": "scy"}}')
+        for step in ("Configure Scalary remote", "Configure Docker credentials", "Bundle"):
+            self.assert_success(self.run_step(step, later))
+        self.assertEqual(self.config()["scalary"]["active_remote"], "ci")
+        helper = subprocess.run(
+            ["bash", "-c", "echo docker-registry.example.invalid | docker-credential-scy get"],
+            cwd=self.root, env=self.child_env | later, capture_output=True, text=True,
+        )
+        self.assert_success(helper)
+        runs = self.scy_runs()
+        self.assertEqual([run[0].split()[:2] for run in runs], [
+            ["scy", "remote"], ["scy", "bundle"], ["docker-credential-scy", "get"],
+        ])
+        # HOME is the runner's and DOCKER_CONFIG is left unset, as without setup-scy's wrappers. The
+        # identity variable is still in the job's environment; the saved remote takes precedence.
+        self.assertEqual({(run[1], run[2], run[3]) for run in runs}, {(str(self.home), "unset", identity)})
+
+        # An identity step after it signs in as its identity again, with the job's own HOME.
+        self.inputs = defaults(self.action) | {
+            "identity": "scid_wi_b0b0b0b0b0b0b0b0b0b0b0b0b0", "host": "example.invalid",
+        }
+        self.assert_success(self.run_step("Set up workload identity", job))
+        self.assert_success(self.run_step("Bundle", self.later_step(job)))
+        runs = self.scy_runs()
+        self.assertEqual([run[0].split()[:2] for run in runs], [["scy", "remote"], ["scy", "bundle"]])
+        self.assertEqual({(run[1], run[3]) for run in runs}, {(job_home, "scid_wi_b0b0b0b0b0b0b0b0b0b0b0b0b0")})
+
+    def test_workload_mode_does_not_check_the_saved_config(self):
+        step = next(s for s in self.action["runs"]["steps"] if s["name"] == "Set up workload identity")
+        self.assertNotIn("scalary-cli.toml", step["run"])
+        self.save_account()
+        self.assert_success(self.run_step("Set up workload identity", self.workload_setup()))
+        self.assertTrue(self.marker.exists())
 
     def test_workload_mode_only_delegates_to_setup_scy(self):
         step = next(

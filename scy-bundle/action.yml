@@ -233,6 +233,21 @@ runs:
         } > "$config_file"
         chmod 600 "$config_file"
 
+        # A setup-scy step earlier in this job (or a scy-bundle step with an
+        # identity) put wrappers first on PATH that run scy as that workload
+        # identity. This step signs in with the service account instead, so
+        # from here on the wrappers run that scy unchanged, with the runner's
+        # own HOME and configuration.
+        setup_scy="${RUNNER_TEMP:-}/setup-scy"
+        if [ -n "${RUNNER_TEMP:-}" ]; then
+          for name in scy docker-credential-scy; do
+            if [ -f "$setup_scy/bin/$name" ] && [ -x "$setup_scy/libexec/$name" ]; then
+              # shellcheck disable=SC2016 # "$@" is for the wrapper to expand
+              printf '#!/usr/bin/env bash\nexec %q "$@"\n' "$setup_scy/libexec/$name" > "$setup_scy/bin/$name"
+            fi
+          done
+        fi
+
     - name: Configure Docker credentials
       if: inputs.identity == ''
       shell: bash
@@ -258,11 +273,6 @@ runs:
         set -euo pipefail
         if [[ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" || -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]]; then
           echo "::error::Add id-token: write to this job's permissions to sign in with a workload identity." >&2
-          exit 1
-        fi
-        config="$HOME/.scalary/scalary-cli.toml"
-        if [[ -e "$config" || -L "$config" ]]; then
-          echo "::error::Run scy-bundle on a fresh runner without a saved Scalary CLI configuration." >&2
           exit 1
         fi
         setup_dir="$GITHUB_ACTION_PATH/../setup-scy"

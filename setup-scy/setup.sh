@@ -111,14 +111,37 @@ else
 fi
 [ "$got" = "$want" ] || fail "$archive failed its checksum: got $got, want $want. Nothing was installed."
 
+# scy reads its configuration from $HOME/.scalary, and an account saved there (by scy auth login, say)
+# would sign scy in ahead of the workload identity. So the real binaries go in libexec, off PATH, and
+# bin holds wrappers that run them with this job's own HOME under RUNNER_TEMP, which no saved
+# configuration on the runner reaches: every scy and docker-credential-scy run in this job signs in
+# as the identity. The runner's saved configuration is left as it is. Docker keeps the runner's own
+# configuration through DOCKER_CONFIG, so docker and scy's Docker credential helper still find it.
+# Each run starts that HOME empty, so a remote an earlier step saved there can't take precedence over
+# the identity this step names.
 bin="$RUNNER_TEMP/setup-scy/bin"
-mkdir -p "$bin"
+libexec="$RUNNER_TEMP/setup-scy/libexec"
+job_home="$RUNNER_TEMP/setup-scy/home"
+rm -rf "$job_home"
+mkdir -p "$bin" "$libexec" "$job_home"
+chmod 0700 "$job_home"
 if [ "$ext" = tar.gz ]; then
-  tar -xzf "$work/$archive" -C "$bin" scy docker-credential-scy
+  tar -xzf "$work/$archive" -C "$libexec" scy docker-credential-scy
 else
-  unzip -o -q "$work/$archive" scy docker-credential-scy -d "$bin"
+  unzip -o -q "$work/$archive" scy docker-credential-scy -d "$libexec"
 fi
-chmod 0755 "$bin/scy" "$bin/docker-credential-scy"
+chmod 0755 "$libexec/scy" "$libexec/docker-credential-scy"
+for name in scy docker-credential-scy; do
+  {
+    echo '#!/usr/bin/env bash'
+    echo "# Written by setup-scy: runs $name as this job's workload identity, whatever ~/.scalary holds."
+    # shellcheck disable=SC2016 # written literally, for the wrapper to expand
+    echo 'if [ -z "${DOCKER_CONFIG:-}" ] && [ -n "${HOME:-}" ]; then export DOCKER_CONFIG="$HOME/.docker"; fi'
+    printf 'export HOME=%q\n' "$job_home"
+    printf 'exec %q "$@"\n' "$libexec/$name"
+  } >"$bin/$name"
+  chmod 0755 "$bin/$name"
+done
 
 echo "$bin" >>"$GITHUB_PATH"
 {
